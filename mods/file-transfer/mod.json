@@ -1,0 +1,12 @@
+{
+  "place": "none",
+  "title": "File Transfer",
+  "palette": [
+    {
+      "title": "File Transfer: open beside this pane",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "file-transfer" },
+      "words": "files upload download transfer"
+    }
+  ]
+}
