@@ -1,12 +1,14 @@
 // File Transfer: Herdr's Files panel (a lazy file browser for the focused pane's
-// folder, with bounded read-only previews) plus upload and download. Files move
-// between this computer and the folder's machine through transfer.sh, which
-// sits next to this file: rsync over ssh, tar over ssh, or herdr-core itself.
+// folder, with bounded read-only previews) plus upload and download, new
+// folder, rename and delete. Files move between this computer and the folder's
+// machine through transfer.sh, which sits next to this file: rsync over ssh,
+// tar over ssh, or herdr-core itself. link.js sends Ctrl-clicked terminal
+// paths here to be previewed.
 //
 // Derived from the `files` mod shipped with Herdr. Apache-2.0.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { spaces, panes, focused, exec, hc, readTextFile, watchFolder, theme, settings, window, home, appHome, pickFiles, pickFolder, notify, props } from "herdr";
+import { v_flex, h_flex, Editor, EditorState, Input, InputState } from "gpui-base";
+import { spaces, panes, focused, exec, hc, readTextFile, watchFolder, theme, settings, window, home, appHome, pickFiles, pickFolder, notify, props, shared } from "herdr";
 
 // The folder this mod is installed as: mods/<MOD>/. Change it if you rename the folder.
 const MOD = "file-transfer";
@@ -20,6 +22,14 @@ const SHOWN = 4;
 // How long a finished transfer stays listed, in ms.
 const LINGER = 8000;
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+// Each runs as `sh -c <script> <label> <path> [<new path>]`, here or on a machine.
+const TAKEN = 'if [ -e "$N" ] || [ -L "$N" ]; then echo "That name is already taken" >&2; exit 1; fi; ';
+const MKDIR = `N=$1; ${TAKEN}mkdir -- "$1"`;
+const RENAME = `N=$2; ${TAKEN}mv -- "$1" "$2"`;
+const DELETE = 'rm -rf -- "$1"';
+// The shared value link.js writes when a path is Ctrl-clicked in a terminal.
+const OPEN = "file-transfer.open";
+const isAbs = path => /^(\/|[A-Za-z]:[\\/])/.test(path);
 const EXISTS = 'd=$1; shift; for n; do if [ -e "$d/$n" ] || [ -L "$d/$n" ]; then printf "%s\\n" "$n"; fi; done';
 
 // The names already taken in a folder, here (on: null) or on a machine.
@@ -118,7 +128,7 @@ export default class FileTransfer extends View {
   init(_props, cx) {
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
-    this.ask = null; this.hover = null; this.width = 368;
+    this.ask = null; this.input = null; this.hover = null; this.width = 368;
     this.refresh(cx);
     cx.timer.every(500, cx => this.refreshIfDue(cx));
     cx.timer.every(1000, cx => this.poll(cx));
@@ -163,7 +173,7 @@ export default class FileTransfer extends View {
     const names = paths.map(base), where = folder || base(context.cwd) || "/";
     const label = names.length === 1 ? names[0] : `${names.length} items`;
     const job = { dir: "up", on, dest, srcs: paths, label, where };
-    this.ask = null;
+    this.closeAsk();
     cx.spawn(async cx => {
       try {
         if (new Set(names).size !== names.length) throw new Error("Two of the picked items have the same name");
@@ -179,8 +189,8 @@ export default class FileTransfer extends View {
   download(path, cx) {
     const context = this.context;
     if (!this.canTransfer() || !context?.cwd) return;
-    const src = path ? `${context.cwd}/${path}` : context.cwd, on = context.on, label = base(src) || "/";
-    this.ask = null;
+    const src = this.full(path), on = path && path === this.file ? this.fileOn : context.on, label = base(src) || "/";
+    this.closeAsk();
     cx.spawn(async cx => {
       let job = { dir: "down", on, srcs: [src], label, where: "" };
       try {
@@ -196,7 +206,7 @@ export default class FileTransfer extends View {
   }
 
   pick(kind, folder, cx) {
-    this.ask = null;
+    this.closeAsk();
     cx.spawn(async cx => {
       try {
         const picked = kind === "folder" ? await pickFolder({ prompt: "Upload" }) : await pickFiles({ prompt: "Upload", multiple: true });
@@ -339,14 +349,16 @@ export default class FileTransfer extends View {
     const visiting = next !== this.context?.key;
     if (visiting) {
       if (this.context) {
-        this.saved.set(this.context.key, { folders: this.folders, file: this.file });
+        this.saved.set(this.context.key, { folders: this.folders, file: this.file, fileOn: this.fileOn });
         this.context.watch?.pending?.cancel();
       }
       const saved = this.saved.get(next);
       this.context = { key: next, cwd, on, dirtyAt: 0 }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
       this.pending = new Set(); this.marks = {}; this.show(null); this.error = null; this.limited = false;
-      this.loading = false;
-      if (saved?.file) this.show(saved.file, cx);
+      this.loading = false; this.closeAsk();
+      if (saved?.file) this.show(saved.file, cx, { on: saved.fileOn });
+      // A Ctrl-click also moves the focus: the file it asked for wins over what was saved.
+      if (this.linked && Date.now() < this.linked.until) this.applyLink(cx);
     }
     const context = this.context;
     const now = Date.now();
@@ -414,28 +426,138 @@ export default class FileTransfer extends View {
         this.folders.delete(folder);
         this.entries.delete(folder);
       }
-    } else {
-      this.folders.add(path);
-      if (!this.entries.has(path) && !this.pending.has(path)) {
-        const context = this.context;
-        this.pending.add(path);
-        cx.spawn(async cx => {
-          try { await this.loadFolder(path, context); }
-          catch (e) { if (this.current(context)) this.error = String(e); }
-          finally { if (this.context === context) this.pending.delete(path); cx.notify(); }
-        });
-      }
-    }
+    } else this.open(path, cx);
     cx.notify();
   }
 
-  show(path, cx) {
-    this.code?.release(); this.code = null; this.file = path; this.fileError = null;
-    if (!path || !cx) return;
-    const context = this.context, root = this.root, on = this.on;
+  // Expands a folder of the tree and loads what is in it.
+  open(path, cx) {
+    this.folders.add(path);
+    if (this.entries.has(path) || this.pending.has(path)) return;
+    const context = this.context;
+    this.pending.add(path);
+    cx.spawn(async cx => {
+      try { await this.loadFolder(path, context); }
+      catch (e) { if (this.current(context)) this.error = String(e); }
+      finally { if (this.context === context) this.pending.delete(path); cx.notify(); }
+    });
+  }
+
+  // A path of the tree ("" is its root) as an absolute path. A file opened
+  // from a terminal link outside the tree already is one.
+  full(path) { return !path ? this.root : isAbs(path) ? path : `${this.root}/${path}`; }
+
+  // ---- terminal links -----------------------------------------------------
+
+  // link.js leaves the Ctrl-clicked path in a shared value; every copy sees it.
+  openLinked(cx) {
+    const req = shared(OPEN);
+    if (!req || typeof req !== "object" || req.id === this.linkId) return;
+    this.linkId = req.id;
+    // Shared values are kept across restarts: an old click is not a request.
+    if (typeof req.path !== "string" || Date.now() - req.at > 15000) return;
+    this.linked = { req, until: Date.now() + 1500 };
+    this.applyLink(cx);
+  }
+
+  applyLink(cx) {
+    const { path, on = null, line, dir } = this.linked.req;
+    const root = this.root?.replace(/\/+$/, "") ?? null;
+    if (root !== null && on === (this.on ?? null) && path.startsWith(root + "/")) {
+      // In the tree: open the folders above it, so going back shows where it is.
+      const rel = path.slice(root.length + 1), parts = rel.split("/");
+      for (let i = 1; i < parts.length + (dir ? 1 : 0); i++) this.open(parts.slice(0, i).join("/"), cx);
+      this.show(dir ? null : rel, cx, { line });
+    } else if (!dir) this.show(path, cx, { on, line });
+  }
+
+  // ---- new folder, rename, delete -----------------------------------------
+
+  closeAsk() { this.input?.release(); this.input = null; this.ask = null; }
+
+  // The row's menu: what can be done with this file or folder.
+  askActions(path, dir, cx) {
+    if (!this.canTransfer() || !this.root) return;
+    this.closeAsk();
+    this.ask = { kind: "actions", path, dir, name: base(path), text: base(path) };
+    cx.notify();
+  }
+
+  // Asks for a name: a new folder's (ask.kind "mkdir") or a new one for ask.path ("rename").
+  askName(ask, value, cx) {
+    if (!this.canTransfer() || !this.root) return;
+    this.closeAsk();
+    this.input = InputState.new({ value, placeholder: "Name" });
+    // Like a file manager: the name is selected, its extension is not.
+    const dot = ask.dir ? -1 : value.lastIndexOf(".");
+    if (value) this.input.set_selected_range({ start: 0, end: dot > 0 ? dot : value.length });
+    this.input.on("change", (_e, cx) => { if (this.ask?.error) this.ask.error = null; cx.notify(); });
+    this.input.on("submit", (_e, cx) => this.submitName(cx));
+    this.input.focus();
+    // The paths are fixed now, so a change of folder while asking cannot redirect it.
+    this.ask = { ...ask, on: this.on, target: this.full(ask.path) };
+    cx.notify();
+  }
+
+  askDelete(path, dir, cx) {
+    if (!path || !this.root) return;
+    this.closeAsk();
+    this.ask = { kind: "delete", path, dir, on: this.on, target: this.full(path),
+      text: `Delete "${base(path)}"${dir ? " and everything in it" : ""}? This cannot be undone.` };
+    cx.notify();
+  }
+
+  submitName(cx) {
+    const ask = this.ask;
+    if (!ask || !this.input || ask.busy) return;
+    const name = this.input.value().trim();
+    if (!name || name === "." || name === ".." || /[\/\0]/.test(name)) { ask.error = "A name cannot be empty, . or .. and cannot contain /"; cx.notify(); return; }
+    if (ask.kind === "rename") {
+      if (name === base(ask.path)) { this.closeAsk(); cx.notify(); return; }
+      const parent = ask.path.includes("/") ? ask.path.slice(0, ask.path.lastIndexOf("/")) : "";
+      const to = parent ? `${parent}/${name}` : name;
+      this.act(ask, RENAME, [ask.target, `${ask.target.slice(0, ask.target.lastIndexOf("/"))}/${name}`], () => this.moved(ask.path, to), cx);
+    } else {
+      this.act(ask, MKDIR, [`${ask.target}/${name}`], cx => { if (ask.path) this.open(ask.path, cx); }, cx);
+    }
+  }
+
+  // Runs one of the scripts where the folder is; the question stays open with the error if it fails.
+  act(ask, script, args, done, cx) {
+    const context = this.context;
+    ask.busy = true; ask.error = null;
     cx.spawn(async cx => {
       try {
-        const text = await readTextFile(`${root}/${path}`, { on });
+        const r = await exec("sh", ["-c", script, "file-transfer", ...args], { on: ask.on, timeout: 600000 });
+        if (r.code !== 0) throw new Error(r.stderr.trim() || `Failed (exit code ${r.code})`);
+        if (this.ask === ask) this.closeAsk();
+        if (this.context === context) { done(cx); context.catchUp = true; this.refresh(cx); }
+      } catch (e) {
+        ask.busy = false; ask.error = String(e?.message ?? e).slice(0, 300);
+        if (this.ask !== ask) notify({ title: "File Transfer", body: ask.error, level: "error" });
+      } finally { cx.notify(); }
+    });
+    cx.notify();
+  }
+
+  // A path of the tree was renamed (to) or deleted (to: null): what was open under it follows.
+  moved(from, to) {
+    const under = path => path === from || path.startsWith(from + "/");
+    for (const folder of [...this.folders]) if (under(folder)) {
+      this.folders.delete(folder); this.entries.delete(folder);
+      if (to !== null) this.folders.add(to + folder.slice(from.length));
+    }
+    if (this.file && under(this.file)) this.show(null);
+  }
+
+  // path: of the tree, or absolute for a file outside it (then `on` is its machine).
+  show(path, cx, { on = this.on, line } = {}) {
+    this.code?.release(); this.code = null; this.file = path; this.fileOn = on; this.fileError = null;
+    if (!path || !cx) return;
+    const context = this.context, target = this.full(path);
+    cx.spawn(async cx => {
+      try {
+        const text = await readTextFile(target, { on });
         if (this.file !== path || !this.current(context)) return;
         if (text === null) { this.fileError = "This file is no longer available"; return; }
         if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
@@ -443,6 +565,12 @@ export default class FileTransfer extends View {
         this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: true,
           value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
+        if (line >= 1 && text) {
+          // Select the line a terminal link named (path:line), which also brings it into view.
+          const lines = text.split("\n"), at = Math.min(line, lines.length) - 1;
+          const start = lines.slice(0, at).reduce((n, l) => n + l.length + 1, 0);
+          this.code.set_selected_range({ start, end: start + lines[at].length });
+        }
       } catch { if (this.file === path && this.current(context)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
       finally { cx.notify(); }
     });
@@ -457,6 +585,7 @@ export default class FileTransfer extends View {
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(hovered ? 4 : 8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
         .on_hover((over, cx) => { if (over) this.hover = path; else if (this.hover === path) this.hover = null; cx.notify(); })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.askActions(path, entry.dir, cx); })
         // Dropped on a folder: into it. Dropped on a file: beside it.
         .on_drop((e, cx) => { cx.stop_propagation(); this.dropped = Date.now(); this.upload(e.paths, entry.dir ? path : prefix, cx); })
         .child(entry.dir ? svg(`mods/${MOD}/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
@@ -464,7 +593,8 @@ export default class FileTransfer extends View {
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
         .when(Boolean(mark), el => el.child(div().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark)))
         .when(hovered && entry.dir, el => el.child(this.button(`up-${path}`, "upload", `Upload into ${entry.name}`, t, cx => this.askUpload(path, cx))))
-        .when(hovered, el => el.child(this.button(`down-${path}`, "download", `Download ${entry.name}`, t, cx => this.download(path, cx)))));
+        .when(hovered, el => el.child(this.button(`down-${path}`, "download", `Download ${entry.name}`, t, cx => this.download(path, cx)))
+          .child(this.button(`more-${path}`, "more", "Rename, delete…", t, cx => this.askActions(path, entry.dir, cx)))));
       if (entry.dir && open) this.rows(path, depth + 1, out, t);
     }
     return out;
@@ -472,6 +602,7 @@ export default class FileTransfer extends View {
 
   askUpload(folder, cx) {
     const name = folder ? base(folder) : base(this.root ?? "") || "/";
+    this.closeAsk();
     this.ask = { kind: "upload", folder, text: `Upload into ${name}` };
     cx.notify();
   }
@@ -483,21 +614,32 @@ export default class FileTransfer extends View {
       .child(svg(icon(name)).size(13).text_color(t.muted));
   }
 
-  // The question above the transfers: what to upload, or whether to replace.
+  // The question above the transfers: what to upload, whether to replace or
+  // delete, what to do with a row, or a name to type.
   askBar(t) {
-    const ask = this.ask;
-    const choice = (id, label, primary, act) => h_flex().id(id).h(26).px(10).flex_none().items_center().rounded(6).border_1().cursor_pointer().text_size(12)
-      .border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground)
-      .hover(s => s.opacity(0.88)).on_click((_e, cx) => act(cx)).child(label);
-    const cancel = choice("ask-cancel", "Cancel", false, cx => { this.ask = null; cx.notify(); });
+    const ask = this.ask, busy = Boolean(ask.busy);
+    const choice = (id, label, look, act) => h_flex().id(id).h(26).px(10).flex_none().items_center().rounded(6).border_1().cursor_pointer().text_size(12)
+      .border_color(look === "danger" ? t.ansi1 : look ? t.solid : t.input).bg(look === "danger" ? t.ansi1 : look ? t.solid : t.raised)
+      .text_color(look === "danger" ? t.background : look ? t.solid_foreground : t.foreground)
+      .hover(s => s.opacity(0.88)).on_click((_e, cx) => { if (!busy) act(cx); }).child(label);
+    let buttons = h_flex().gap(6).justify_end().child(choice("ask-cancel", "Cancel", false, cx => { this.closeAsk(); cx.notify(); }));
+    if (ask.kind === "upload") buttons = buttons
+      .child(choice("ask-folder", "Folder…", false, cx => this.pick("folder", ask.folder, cx)))
+      .child(choice("ask-files", "Files…", true, cx => this.pick("files", ask.folder, cx)));
+    else if (ask.kind === "replace") buttons = buttons.child(choice("ask-replace", "Replace", true, cx => { this.closeAsk(); this.start(ask.job, cx); }));
+    else if (ask.kind === "actions") buttons = buttons
+      .when(ask.dir, el => el.child(choice("ask-mkdir", "New folder", false, cx => this.askName({ kind: "mkdir", path: ask.path, text: `New folder in ${ask.name}` }, "", cx))))
+      .child(choice("ask-rename", "Rename", false, cx => this.askName({ kind: "rename", path: ask.path, dir: ask.dir, text: `Rename ${ask.name}` }, ask.name, cx)))
+      .child(choice("ask-delete", "Delete", false, cx => this.askDelete(ask.path, ask.dir, cx)));
+    else if (ask.kind === "delete") buttons = buttons.child(choice("ask-delete-yes", busy ? "Deleting…" : "Delete", "danger", cx => this.act(ask, DELETE, [ask.target], () => this.moved(ask.path, null), cx)));
+    else buttons = buttons.child(choice("ask-save", busy ? "Working…" : ask.kind === "mkdir" ? "Create" : "Rename", true, cx => this.submitName(cx)));
     return v_flex().id("ask").flex_none().p(10).gap(8).border_t(1).border_color(t.border).bg(t.surface)
+      .on_key_down((e, cx) => { if (e.key === "escape") { this.closeAsk(); cx.stop_propagation(); cx.notify(); } })
       .child(div().text_size(12).child(ask.text))
-      .child(ask.kind === "upload"
-        ? h_flex().gap(6).justify_end().child(cancel)
-            .child(choice("ask-folder", "Folder…", false, cx => this.pick("folder", ask.folder, cx)))
-            .child(choice("ask-files", "Files…", true, cx => this.pick("files", ask.folder, cx)))
-        : h_flex().gap(6).justify_end().child(cancel)
-            .child(choice("ask-replace", "Replace", true, cx => { this.ask = null; this.start(ask.job, cx); })));
+      .when(Boolean(this.input) && (ask.kind === "mkdir" || ask.kind === "rename"), el => el.child(
+        Input.new(this.input).h(30).px(8).rounded(6).border_1().border_color(t.accent).bg(t.background).text_size(12).text_color(t.foreground)))
+      .when(Boolean(ask.error), el => el.child(div().text_size(11).text_color(t.ansi1).child(ask.error)))
+      .child(buttons);
   }
 
   jobRow(job, t) {
@@ -524,7 +666,10 @@ export default class FileTransfer extends View {
   render(cx) {
     if (key() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
+    this.openLinked(cx);
     const t = theme();
+    // A file outside the tree shows the end of its path: the start is the least telling part.
+    const shownFile = this.file && isAbs(this.file) ? `…/${this.file.split(/[\\/]/).slice(-2).join("/")}` : this.file;
     const font = this.code ? settings() : null;
     const jobs = store().jobs, can = this.canTransfer() && Boolean(this.root);
     return v_flex().id("file-transfer").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
@@ -532,9 +677,13 @@ export default class FileTransfer extends View {
       .child(h_flex().h(42).flex_none().pl(14).pr(10).gap(8).items_center().border_b(1).border_color(t.border)
         .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
         .child(div().font_semibold().child("Files"))
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? ""))
+        .child(div().id("files-where").flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim)
+          .when(Boolean(this.file), el => el.tooltip(this.full(this.file) ?? ""))
+          .child(shownFile ?? this.root?.split(/[\\/]/).pop() ?? ""))
         .when(can, el => el.child(h_flex().flex_none().gap(2)
-          .when(!this.file, el => el.child(this.button("head-up", "upload", "Upload into this folder", t, cx => this.askUpload("", cx))))
+          .when(!this.file, el => el
+            .child(this.button("head-mkdir", "folder-plus", "New folder", t, cx => this.askName({ kind: "mkdir", path: "", text: `New folder in ${base(this.root) || "/"}` }, "", cx)))
+            .child(this.button("head-up", "upload", "Upload into this folder", t, cx => this.askUpload("", cx))))
           .child(this.button("head-down", "download", this.file ? `Download ${base(this.file)}` : "Download this folder", t, cx => this.download(this.file ?? "", cx))))))
       .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
         // Dropped beside the rows: into the folder shown. A row's own drop comes first.

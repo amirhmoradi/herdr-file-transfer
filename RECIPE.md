@@ -4,7 +4,9 @@ Herdr's Files panel with upload and download. The person browses the folder of
 the terminal they are in, on this computer or on another machine, and moves
 files between their computer and that folder: buttons in the header and on
 each row, drag and drop onto the tree, and a strip at the bottom that shows
-each transfer's progress.
+each transfer's progress. Rows can also be renamed and deleted and folders
+made. A Ctrl-click on a path in a terminal opens that file in the panel; on a
+URL, the browser.
 
 ![File Transfer](preview.png)
 
@@ -14,24 +16,32 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
 13px text. Top to bottom:
 
 - **Header**, 42px, 1px `border` below. Left: "Files" in semibold. Then the
-  shown folder's name, 12px `dim`, right-aligned, truncated. Right: two 22px
-  icon buttons, upload then download, 13px icons in `muted`, `raised` fill on
+  shown folder's name, 12px `dim`, right-aligned, truncated. Right: three 22px
+  icon buttons, new folder, upload, download, 13px icons in `muted`, `raised` fill on
   hover, each with a tooltip. While a file is previewed the header starts with
   a "←" back control, shows the file's path instead of the folder's name, and
-  keeps only the download button.
+  keeps only the download button. A previewed file outside the shown folder
+  shows "…/" and the last two parts of its path, with the whole path as a
+  tooltip.
 - **Tree**, fills the rest and scrolls. Rows are 28px, 7px corners, `hover`
   fill under the pointer, indented 18px per level. A folder row has a chevron
   (12px, `dim`) and a folder icon (14px, `muted`); a file row has a file icon.
   A git mark sits at the right of a changed row: `A` in `ansi2`, `D` and `U`
   in `ansi1`, `M` in `blocked`. The row under the pointer also shows its
-  action buttons at the far right: upload (folders only) and download.
+  action buttons at the far right: upload (folders only), download and "⋯".
 - **Preview**, in place of the tree when a file is open: a read-only code view
   with line numbers and syntax colors from the theme.
 - **Question bar**, only while there is something to decide. 1px `border`
   above, `surface` fill, 10px padding: one line of 12px text, then
   right-aligned 26px buttons. "Upload into <folder>" has Cancel, Folder… and
   Files… (Files… is the primary button: `solid` fill, `solid_foreground`
-  text). "<name> is already in <folder>. Replace?" has Cancel and Replace.
+  text). "<name> is already in <folder>. Replace?" has Cancel and Replace. A row's
+  menu shows the row's name with Cancel, New folder (folders only), Rename
+  and Delete, all plain buttons. "Rename <name>" and "New folder in <folder>"
+  add a 30px text input (`background` fill, 1px `accent` border) above Cancel
+  and a primary Rename or Create; an error shows under the input in 11px
+  `ansi1`. "Delete "<name>" and everything in it? This cannot be undone." has
+  Cancel and a Delete button with `ansi1` fill and `background` text.
 - **Transfers strip**, only while there are transfers. 1px `border` above. One
   line per transfer, newest first, at most four: an upload or download arrow
   (13px), the item's name (or "3 items"), a status at the right in 11px `dim`,
@@ -52,6 +62,25 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
   shown folder.
 - Row download, header download (the whole shown folder, or the previewed
   file): the system folder picker opens with the button "Download here".
+- "⋯" on a row, or a right-click on it, opens the row's menu in the question
+  bar. Rename opens the input with the name filled in and selected up to its
+  extension. The header's new-folder button asks for a name in the shown
+  folder; New folder in a folder's menu, inside that folder, which is then
+  opened. Enter confirms, Esc cancels and the keyboard goes back to the
+  terminal. A taken name is refused with "That name is already taken" and the
+  input stays. Delete removes the item for good after its second click.
+  Afterwards the tree reloads; open folders under a renamed folder stay open.
+  A change of shown folder closes the question bar.
+- Ctrl-click (Cmd-click on macOS) on a file path in a terminal: the panel
+  comes into view (its stack child is selected and hidden parents are shown)
+  and previews the file, selecting the line the path names. A file inside the
+  shown folder also has the folders above it opened in the tree. A folder
+  inside the shown folder is opened in the tree. A file elsewhere on the
+  terminal's machine is previewed by its absolute path, and its download
+  button downloads it. If no layout block holds the mod, it opens as a pane
+  to the right of the clicked pane. Paths that do not exist, and folders
+  outside the shown folder, are passed on.
+- Ctrl-click on an http(s) URL opens it in this computer's browser.
 - Before a transfer starts, the destination is checked for the same names. If
   any are there, the question bar asks to Replace.
 - A transfer's arrow is `accent` while it runs, `ansi2` when done, `ansi1`
@@ -73,13 +102,17 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
 One mod, `mods/file-transfer/`, started as a copy of Herdr's shipped `files`
 mod (tree, previews, git marks, refresh timing are its code, unchanged).
 
-- `mod.json`: `{ "place": "none", "title": "File Transfer", "palette": [...] }`
-  with one palette entry, "File Transfer: open beside this pane", running
-  `pane.split { direction: "right", mod: "file-transfer" }`.
+- `mod.json`: `{ "place": "none", "title": "File Transfer", "palette": [...],
+  "link_handlers": [...] }` with one palette entry, "File Transfer: open
+  beside this pane", running `pane.split { direction: "right", mod:
+  "file-transfer" }`, and the link rules `{ "kind": "file", "pattern": "." }`
+  and `{ "kind": "url", "pattern": "^https?://" }`.
+- `link.js`: exports `handleLink`.
 - `main.js`: the view. Props: `method` (`"rsync" | "ssh" | "hc"`, optional)
   forces how files travel.
 - `transfer.sh`: a POSIX `sh` worker that runs on this computer.
-- Icons: `upload.svg`, `download.svg`, `close.svg`, `file.svg`, `folder.svg`,
+- Icons: `upload.svg`, `download.svg`, `close.svg`, `more.svg`,
+  `folder-plus.svg`, `file.svg`, `folder.svg`,
   `chevron-right.svg`, `chevron-down.svg` (Lucide, 24px viewBox, stroke 2).
 
 To put it in place of the Files panel: `layout.clone { name: "main" }`, then
@@ -89,12 +122,35 @@ button still opens it.
 
 `herdr` functions: `spaces`, `panes`, `focused`, `window`, `theme`, `settings`,
 `props`, `exec`, `hc`, `readTextFile`, `watchFolder`, `home`, `appHome`,
-`pickFiles`, `pickFolder`, `notify`. Elements: `div`, `svg`, `h_flex`,
-`v_flex`, `Editor`/`EditorState`, with `.on_drop`, `.on_hover`, `.tooltip`,
-`.frames`, `.on_size_change`.
+`pickFiles`, `pickFolder`, `notify`, `shared`; in `link.js`: `exec`, `run`,
+`panes`, `layout`, `setShared`. Elements: `div`, `svg`, `h_flex`, `v_flex`,
+`Editor`/`EditorState`, `Input`/`InputState`, with `.on_drop`, `.on_hover`,
+`.on_mouse_down("right")`, `.on_key_down`, `.tooltip`, `.frames`,
+`.on_size_change`.
 
-Programs: `sh`, `tar`, `cp`, `rsync`, `ssh`, `split`, `hc` on this computer;
-`sh`, `tar`, `dd`, `mktemp` and optionally `rsync` on the machine.
+Programs: `sh`, `tar`, `cp`, `rsync`, `ssh`, `split`, `hc`, and `xdg-open` or
+`open` on this computer; `sh`, `tar`, `dd`, `mktemp` and optionally `rsync` on
+the machine; `mkdir`, `mv`, `rm` where the shown folder is.
+
+New folder, rename and delete each run one `sh -c` script through
+`exec(..., { on })` with a 10 minute timeout: `mkdir -- <path>`,
+`mv -- <from> <to>`, both after checking that the new name is free (`-e` or
+`-L`), and `rm -rf -- <path>`. The absolute paths and the machine are fixed
+when the question opens. Names that are empty, `.`, `..` or contain `/` are
+refused before anything runs.
+
+`handleLink({ link, source })`: for a URL, runs `xdg-open`, then `open`, then
+`cmd /c start`, and answers "handled" at the first that exits 0, else "pass".
+For a file, it takes `link.path`, `link.raw`, and `link.raw` without a
+`:line[:column]` or `#L<n>` suffix (a `file:` URI is decoded instead), and
+runs one script on `source.machine` that resolves each against `source.cwd`
+(`~` is `$HOME`) and prints `d` or `f` and the physical absolute path of the
+first that exists. None: "pass". Then it writes
+`setShared("file-transfer.open", { id, at, path, on, dir, line })`, walks
+`layout()` to the block whose `content.mod` is the mod, runs `layout.select`
+on each stack above it and `layout.show` on each hidden node, and answers
+"handled". The view reads the shared value on every render, acts once per
+`id`, and ignores one older than 15 seconds (shared values outlive a restart).
 
 `transfer.sh` commands, all called through `exec("sh", [script, ...])`:
 
@@ -149,8 +205,19 @@ and drops finished ones after 8 seconds. Job folders are in
   not clicked.
 - There is no element width in percent. The progress bar's width comes from
   the root's `on_size_change`, divided by `settings().zoom`.
-- The mod's folder name is the constant `MOD` at the top of `main.js`. Icons
-  and `transfer.sh` are found through it; change it if the folder is renamed.
+- A Ctrl-click also focuses the clicked terminal, which changes the shown
+  folder and resets the preview a moment after the link arrives. Keep the
+  request for 1.5 seconds and apply it again after such a change.
+- Herdr adds the mod to `link_handlers` only on a personal layout. Shipped
+  layouts never run it.
+- Build the question bar's buttons by reassigning (`buttons =
+  buttons.child(...)`), not by calling `.child` for its side effect.
+- Esc reaches the question bar only while its input has the keyboard.
+- `set_selected_range` on the preview's `EditorState` is what scrolls to the
+  line; there is no scroll call.
+- The mod's folder name is the constant `MOD` at the top of `main.js` and of
+  `link.js`. Icons, `transfer.sh` and the layout block are found through it; change it if
+  the folder is renamed.
 - The system pickers and drag and drop cannot be driven from a script. Check
   them by hand.
 - It assumes macOS or Linux where the app runs, and a Unix-like machine.
@@ -172,5 +239,16 @@ and drops finished ones after 8 seconds. Job folders are in
 - Uploading into a folder that was deleted on the machine shows "Failed" with
   the error under it and posts an error notification.
 - In a space on this computer, a download copies the item to the picked folder.
+- In a row's menu, Rename to a free name renames the item on the machine and
+  in the tree; to a taken name shows "That name is already taken" and changes
+  nothing.
+- New folder from the header makes the folder in the shown folder; from a
+  folder's menu, inside that folder.
+- Delete, then Delete again, removes a folder and what is in it; Cancel or a
+  single click removes nothing.
+- With the panel closed, a Ctrl-click on `/tmp/x.txt:40` in a terminal on an
+  ssh machine opens the panel on that file with line 40 in view; on
+  `sub/file.txt`, the file is previewed and "←" shows `sub` opened; on
+  `https://example.com`, the browser opens it.
 - Opened with the palette entry, the pane shows the folder of the terminal
   beside it.
