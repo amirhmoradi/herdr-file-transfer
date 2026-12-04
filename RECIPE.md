@@ -26,6 +26,16 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
   while saving. A previewed file outside the shown folder
   shows "…/" and the last two parts of its path, with the whole path as a
   tooltip.
+- **Tabs**, under the header while any file is open: 32px, `surface` fill, 1px
+  `border` below, 4px side padding, scrolling sideways. A tab is 28px high,
+  at most 200px wide, 6px top corners, 12px text, the file's name truncated
+  (`name · folder` when two open files share a name), italic for a preview
+  tab. The shown tab has `background` fill, `foreground` text and a 1px
+  `border` frame open at the bottom; the others `muted` text, `foreground`
+  under the pointer. At its right an 18px close control: ✕ (11px, `muted`,
+  `raised` under the pointer), visible on the shown tab and under the
+  pointer; ● in `accent` instead while the file has unsaved changes and the
+  pointer is elsewhere. Tooltip: the whole path.
 - **Tree**, fills the rest and scrolls. Rows are 28px, 7px corners, `hover`
   fill under the pointer, indented 18px per level. A folder row has a chevron
   (12px, `dim`) and a folder icon (14px, `muted`); a file row has a file icon.
@@ -85,8 +95,21 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
 - A save first checks that the file is still the text it was opened with. If
   not, the question bar asks: Keep mine saves over it, Use the disk's drops
   the draft and opens the file again. After a save the tree reloads.
-- "←" with unsaved changes asks Save, Discard or Cancel; Save goes back once
-  it has saved.
+- Clicking a file row opens it in a preview tab, which the next click on
+  another file replaces (a preview tab with unsaved changes is not
+  replaced). A double click on the row or the tab, or typing, keeps it. A new
+  tab goes right after the shown one. More than 20: the oldest without
+  unsaved changes closes.
+- Each tab keeps its own `EditorState`, so its cursor, scroll and undo
+  survive switching. Showing a tab without unsaved changes reads the file
+  again and takes the disk's text if it changed.
+- "←" shows the tree, with the tabs kept and none selected.
+- ✕ or a middle click closes a tab and shows its right-hand neighbour, else
+  its left, else the tree. With unsaved changes it shows that tab and asks
+  Save, Discard or Cancel; Save closes it once it has saved.
+- Rename moves a tab (and its draft) with its file; delete closes it.
+- Leaving a folder keeps its tabs for coming back, but frees their editors;
+  drafts keep the edits and the editors are made again when shown.
 - Cmd-F opens the find bar and focuses the search, filled with the editor's
   selection when it is on one line, and selects the first match after where
   the cursor was. Cmd-Alt-F on macOS, Ctrl-H elsewhere, also opens the replace
@@ -287,6 +310,12 @@ and drops finished ones after 8 seconds. Job folders are in
 - Enter in an `Input` fires `submit`; Shift-Enter reaches the bar's
   `on_key_down` and may also submit. Record when Shift-Enter was pressed and
   ignore a submit within 100 ms of it.
+- All per-file state lives on the tab object. The view's `file`, `code`,
+  `original`, `readonly`, `saving` and `fileError` are getters of the shown
+  tab, so code written for one open file keeps working, and an assignment to
+  one throws: write to the tab instead.
+- Herdr binds Cmd-W, Ctrl-Tab and Cmd-Alt-arrows globally. Do not take them
+  for file tabs.
 - Keep drafts on the `globalThis` store, not on the view: the view is made
   again on reload and when the shown folder changes.
 - `set_selected_range` on the editor's `EditorState` is what scrolls to the
@@ -329,8 +358,13 @@ and drops finished ones after 8 seconds. Job folders are in
 - Opening a text file, typing and pressing Cmd-S (Ctrl-S on Linux) saves it,
   locally and on an ssh machine; `cat` on the machine shows the new text, and
   its mode and owner are unchanged. A file with CRLF endings keeps them.
-- Typing, going to another terminal and back: the file reopens with the edits
-  and its row shows ●. "←" then asks; Discard brings back the file on disk.
+- Typing, going to another terminal and back: the tab is still there with
+  the edits, and the file's row shows ●. Closing its tab asks; Discard closes
+  it and the file on disk is unchanged.
+- Clicking three files in turn leaves one italic tab; double-clicking one
+  leaves it upright and the next click adds a second tab. Switching tabs
+  keeps each one's cursor. Editing a file in a terminal, then showing its
+  clean tab, shows the new text.
 - Changing the file in a terminal after opening it, then saving, asks Keep
   mine or Use the disk's; each does what it says.
 - A file with invalid UTF-8 opens read-only with the note under it.

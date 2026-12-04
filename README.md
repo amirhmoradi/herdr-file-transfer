@@ -25,7 +25,8 @@ Ctrl+Click in a terminal or an agent's conversation, as an IDE does.
 - **New folder, rename and delete** on any row of the tree, here or on a
   remote machine. Delete always asks first.
 - **Edit text files** in place, here or on a remote machine: open a file,
-  type, find and replace, and save with Cmd+S (Ctrl+S on Linux). Unsaved changes are kept while
+  type, find and replace, and save with Cmd+S (Ctrl+S on Linux). Several files
+  stay open in tabs. Unsaved changes are kept while
   you look elsewhere, and a file changed on disk is never overwritten without
   asking.
 - **Ctrl+Click a path** (Cmd+Click on macOS) in a terminal or an agent's
@@ -110,7 +111,11 @@ one key away. A cloned layout does not pick up later changes Herdr makes to
 | Save the file you are editing | Cmd+S (Ctrl+S on Linux), or the save button that appears in the header |
 | Find in the file | Cmd+F (Ctrl+F on Linux) |
 | Find and replace | Cmd+Option+F (Ctrl+H on Linux), or **›** at the left of the find bar |
-| Drop your changes | **←**, then **Discard** |
+| Keep a file open in a tab | Double-click its row or its tab, or start typing in it |
+| Switch between open files | Click a tab |
+| Go back to the tree | **←** in the header (the tabs stay open) |
+| Close a tab | Its **✕**, or middle-click it |
+| Drop your changes | Close the tab, then **Discard** |
 | Download the file you have open | Click the download arrow in the header (it downloads the saved file, not unsaved changes) |
 | Make a folder | Click the folder-plus button in the panel header; or, inside a subfolder, open that folder's menu and click **New folder** |
 | Rename or delete | Hover the row and click **⋯**, or right-click the row, then **Rename** or **Delete** |
@@ -143,8 +148,8 @@ like a basic code editor: undo, select, copy and paste, Tab to indent.
   as the file had them (CRLF stays CRLF).
 - **Unsaved changes are kept** while Herdr runs: switching to another
   terminal, opening another file or a reload of the mod does not lose them,
-  and the file reopens with them. **←** with unsaved changes asks **Save**,
-  **Discard** or **Cancel**. Quitting Herdr loses them.
+  and the file reopens with them. Closing a tab with unsaved changes asks
+  **Save**, **Discard** or **Cancel**. Quitting Herdr loses them.
 - **Changed on disk**: before writing, the panel checks the file is still as
   it was when you opened it. If something else changed it (a `git pull`, an
   agent, another editor), it asks: **Keep mine** overwrites it with your
@@ -157,6 +162,28 @@ like a basic code editor: undo, select, copy and paste, Tab to indent.
   valid UTF-8 open read-only, with a note at the bottom saying why: saving them
   here would cut them off or damage them. Binary files and files over 1 MiB
   have no preview at all.
+
+### Tabs
+
+Every file you open gets a tab in a strip under the header, as in VS Code:
+
+- A single click opens a **preview** tab, in italics. The next file you click
+  replaces it, so browsing the tree does not pile up tabs. Double-click the
+  row or the tab, or start typing, and the tab stays.
+- Each tab keeps its cursor, scroll and undo history while you switch. A tab
+  without unsaved changes picks up what changed on disk when you come back
+  to it.
+- **←** goes back to the tree; the tabs stay open, with none selected.
+- **✕** (shown under the pointer and on the selected tab) or a middle click
+  closes a tab. A tab with unsaved changes shows ● in place of ✕, and asks
+  before closing. Two open files with the same name also show their folder.
+- Each folder and machine the panel shows keeps its own tabs. Going to
+  another terminal and back brings them back.
+- At most 20 tabs: opening one more closes the oldest without unsaved
+  changes.
+
+Herdr already uses Cmd+W and Ctrl+Tab for its own tabs, so file tabs have no
+keyboard shortcuts.
 
 ### Find and replace
 
