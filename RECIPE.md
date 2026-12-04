@@ -5,7 +5,7 @@ the terminal they are in, on this computer or on another machine, and moves
 files between their computer and that folder: buttons in the header and on
 each row, drag and drop onto the tree, and a strip at the bottom that shows
 each transfer's progress. Rows can also be renamed and deleted and folders
-made, and text files edited and saved in place, here or on the machine. A Ctrl-click on a path in a terminal opens that file in the panel; on a
+made, and text files edited (with find and replace) and saved in place, here or on the machine. A Ctrl-click on a path in a terminal opens that file in the panel; on a
 URL, the browser.
 
 ![File Transfer](preview.png)
@@ -37,6 +37,16 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
   line numbers and syntax colors from the theme. A file that cannot be saved
   safely is read-only, with one 11px `dim` line under it, 1px `border` above:
   "Read-only · too large to edit here" or "Read-only · not valid UTF-8".
+- **Find bar**, between the header and the editor while open: `surface`
+  fill, 1px `border` below, 6px by 8px padding, two rows 6px apart. First
+  row: a 20px chevron (`dim`, right when replace is hidden, down when shown;
+  absent for read-only files), the search field (26px, 6px corners, 1px
+  `input` border, `ansi1` for an invalid pattern, `background` fill) holding
+  three 20px toggles at its right, "Aa", "ab" and ".*" in 11px (`accent`
+  border and `raised` fill when on, `muted` text when off), then the count in
+  11px (`dim`, `ansi1` for "No results" or an error), then the up and down
+  arrows and ✕ as 22px icon buttons. Replace row: a 20px gap, the replace
+  field, and 26px "Replace" and "All" buttons.
 - **Question bar**, only while there is something to decide. 1px `border`
   above, `surface` fill, 10px padding: one line of 12px text, then
   right-aligned 26px buttons. "Upload into <folder>" has Cancel, Folder… and
@@ -77,6 +87,24 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
   the draft and opens the file again. After a save the tree reloads.
 - "←" with unsaved changes asks Save, Discard or Cancel; Save goes back once
   it has saved.
+- Cmd-F opens the find bar and focuses the search, filled with the editor's
+  selection when it is on one line, and selects the first match after where
+  the cursor was. Cmd-Alt-F on macOS, Ctrl-H elsewhere, also opens the replace
+  row. Typing searches as you go. Enter and Shift-Enter, Cmd-G and
+  Cmd-Shift-G, F3 and Shift-F3, or the arrows, select the next or previous
+  match, wrapping around. Esc closes the bar and gives the editor the
+  keyboard.
+- Matches are counted up to 10,000; the current one is the editor's
+  selection. Case-insensitive unless "Aa"; "ab" wraps the search in `\b`; ".*"
+  takes it as a JavaScript regular expression with the `m` flag. Empty
+  matches are skipped.
+- Replace replaces the selected match (with no match selected, it selects
+  the next one) and selects the next. Enter in the replace field does the
+  same. All, or Cmd-Enter in the bar, replaces every match as one edit;
+  the count then reads "Replaced 12". With ".*" the replacement expands `$1`,
+  `$<name>`, `$&`, `$$`, `\n`, `\t` and `\\`; otherwise it is literal.
+  Replacing marks the file unsaved like typing does.
+- The find bar stays open across files and searches each one as it opens.
 - Header upload, or a folder row's upload: the question bar asks Files… or
   Folder…, then the system picker opens (several files, or one folder).
 - Dropping files or folders from the desktop onto a folder row uploads into
@@ -135,6 +163,7 @@ mod (tree, git marks, refresh timing are its code, unchanged).
   forces how files travel.
 - `transfer.sh`: a POSIX `sh` worker that runs on this computer.
 - Icons: `upload.svg`, `download.svg`, `close.svg`, `more.svg`, `save.svg`,
+  `arrow-up.svg`, `arrow-down.svg`,
   `folder-plus.svg`, `file.svg`, `folder.svg`,
   `chevron-right.svg`, `chevron-down.svg` (Lucide, 24px viewBox, stroke 2).
 
@@ -250,6 +279,14 @@ and drops finished ones after 8 seconds. Job folders are in
 - Cmd-S: `on_key_down` on the panel's root sees keys while the editor holds
   the keyboard; compare `e.keystroke` with `"cmd-s"`, which means Ctrl-S on
   Linux and Windows. No `keys.json` entry is needed.
+- The editor has no find or highlight of its own. `set_selected_range`
+  shows a match and scrolls to it. `replace(text)` replaces the selection
+  as one undo step, so Replace all selects the whole text and replaces it
+  with the new text once. Call the draft update yourself after a
+  programmatic replace.
+- Enter in an `Input` fires `submit`; Shift-Enter reaches the bar's
+  `on_key_down` and may also submit. Record when Shift-Enter was pressed and
+  ignore a submit within 100 ms of it.
 - Keep drafts on the `globalThis` store, not on the view: the view is made
   again on reload and when the shown folder changes.
 - `set_selected_range` on the editor's `EditorState` is what scrolls to the
@@ -297,5 +334,10 @@ and drops finished ones after 8 seconds. Job folders are in
 - Changing the file in a terminal after opening it, then saving, asks Keep
   mine or Use the disk's; each does what it says.
 - A file with invalid UTF-8 opens read-only with the note under it.
+- Cmd-F with "foo" selected finds every "foo" with the right count; Enter
+  walks through them and wraps. "Aa", "ab" and ".*" change the count as
+  expected; `a(` with ".*" reads "Invalid regular expression".
+- Replace with `(\w+)=(\w+)` → `$2=$1` swaps one pair at a time; All swaps
+  the rest, and one Cmd-Z brings them back. The file then shows ●.
 - Opened with the palette entry, the pane shows the folder of the terminal
   beside it.

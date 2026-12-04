@@ -25,7 +25,7 @@ Ctrl+Click in a terminal or an agent's conversation, as an IDE does.
 - **New folder, rename and delete** on any row of the tree, here or on a
   remote machine. Delete always asks first.
 - **Edit text files** in place, here or on a remote machine: open a file,
-  type, and save with Cmd+S (Ctrl+S on Linux). Unsaved changes are kept while
+  type, find and replace, and save with Cmd+S (Ctrl+S on Linux). Unsaved changes are kept while
   you look elsewhere, and a file changed on disk is never overwritten without
   asking.
 - **Ctrl+Click a path** (Cmd+Click on macOS) in a terminal or an agent's
@@ -108,6 +108,8 @@ one key away. A cloned layout does not pick up later changes Herdr makes to
 | Download the whole shown folder | Click the download arrow in the panel header |
 | Edit a file | Click its row, then type in it |
 | Save the file you are editing | Cmd+S (Ctrl+S on Linux), or the save button that appears in the header |
+| Find in the file | Cmd+F (Ctrl+F on Linux) |
+| Find and replace | Cmd+Option+F (Ctrl+H on Linux), or **›** at the left of the find bar |
 | Drop your changes | **←**, then **Discard** |
 | Download the file you have open | Click the download arrow in the header (it downloads the saved file, not unsaved changes) |
 | Make a folder | Click the folder-plus button in the panel header; or, inside a subfolder, open that folder's menu and click **New folder** |
@@ -156,8 +158,28 @@ like a basic code editor: undo, select, copy and paste, Tab to indent.
   here would cut them off or damage them. Binary files and files over 1 MiB
   have no preview at all.
 
-There is no find and replace, multiple cursors, autocomplete or new-file
-action yet.
+### Find and replace
+
+Cmd+F (Ctrl+F on Linux and Windows) opens a find bar above the file; text
+selected on one line becomes the search. Cmd+Option+F (Ctrl+H on Linux and
+Windows), or the **›** at its left, adds the replace row.
+
+| To | Do |
+|---|---|
+| Go to the next or previous match | Enter or Shift+Enter in the search field; Cmd+G or Cmd+Shift+G (F3 or Shift+F3) anywhere; or the arrows |
+| Match case, whole words, regular expressions | **Aa**, **ab** and **.\*** in the search field |
+| Replace the selected match | **Replace**, or Enter in the replace field. With no match selected it selects the next one first |
+| Replace every match | **All**, or Cmd+Enter in the bar. One Undo puts them all back |
+| Close the bar | Esc, or **✕** |
+
+The count reads "3 of 12", "No results", or "Invalid regular expression". The
+current match is shown as the editor's selection; other matches are not
+highlighted. With regular expressions, the replacement can use `$1`, `$<name>`,
+`$&` and `$$`, and `\n`, `\t`; without them it is inserted as typed. Searches
+use JavaScript regular expressions, with `^` and `$` matching at each line.
+Read-only files can be searched but not replaced.
+
+There are no multiple cursors, autocomplete or new-file action yet.
 
 ## Ctrl+Click in terminals
 
@@ -242,7 +264,8 @@ can read and run by hand. Link handling is in
 ## Limits
 
 - No move, copy or new-file actions, and no trash: delete is permanent.
-- Editing is basic: no find and replace, no new file. Files over 400,000
+- Editing is basic: find and replace in one file, no new file. Find shows
+  only the current match, counting up to 10,000. Files over 400,000
   characters or not valid UTF-8 are read-only; files over 1 MiB and binary
   files have no preview.
 - Unsaved changes live in memory and are lost when Herdr quits.
