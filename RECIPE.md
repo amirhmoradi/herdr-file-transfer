@@ -62,8 +62,10 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
   right-aligned 26px buttons. "Upload into <folder>" has Cancel, Folder… and
   Files… (Files… is the primary button: `solid` fill, `solid_foreground`
   text). "<name> is already in <folder>. Replace?" has Cancel and Replace. A row's
-  menu shows the row's name with Cancel, New folder (folders only), Rename
-  and Delete, all plain buttons. "Save your changes to "<name>"?" has Cancel,
+  menu shows the row's name with Cancel, Copy relative path, Copy path, a
+  primary Add to chat, then New folder (folders only), Rename and Delete; the
+  buttons wrap onto a second line in a narrow panel. A tab's menu has only
+  Cancel and the three path buttons. "Save your changes to "<name>"?" has Cancel,
   Discard and Save. ""<name>" changed on disk since you opened it. Keep your
   version or the one on disk?" has Cancel, Use the disk's and Keep mine.
   "Cannot save "<name>"" shows the error and has Cancel and Try again.
@@ -144,6 +146,17 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
   input stays. Delete removes the item for good after its second click.
   Afterwards the tree reloads; open folders under a renamed folder stay open.
   A change of shown folder closes the question bar.
+- A right-click on a tab opens the same menu with only the path buttons.
+  Copy relative path copies the path from the shown folder (`.` for the
+  folder itself; a file outside it stays whole); Copy path copies the full
+  path on the folder's machine. Either posts a short "Copied" notification.
+- Add to chat finds the agent to type into: of the agents in the shown tab,
+  the focused terminal if it is one, else the one marked focused, else the one
+  that changed last; with no agent there, the focused terminal; with neither,
+  a warning notification "No chat to add to". It focuses that terminal
+  (`pane.focus {terminal}`), puts `@<relative path> ` on the clipboard (quoted
+  if it has spaces), runs `terminal.paste`, and after 500 ms puts the old
+  clipboard text back if the clipboard still holds the path.
 - Ctrl-click (Cmd-click on macOS) on a file path in a terminal: the panel
   comes into view (its stack child is selected and hidden parents are shown)
   and previews the file, selecting the line the path names. A file inside the
@@ -314,6 +327,10 @@ and drops finished ones after 8 seconds. Job folders are in
   `original`, `readonly`, `saving` and `fileError` are getters of the shown
   tab, so code written for one open file keeps working, and an assignment to
   one throws: write to the tab instead.
+- There is no command to type text into a terminal: `terminal.send_key`
+  takes one key, and `terminal.paste` pastes the clipboard into the focused
+  terminal. Focus the terminal first, then paste. `read_from_clipboard` is
+  `undefined` for an image, which cannot be put back.
 - Herdr binds Cmd-W, Ctrl-Tab and Cmd-Alt-arrows globally. Do not take them
   for file tabs.
 - Keep drafts on the `globalThis` store, not on the view: the view is made
@@ -349,6 +366,11 @@ and drops finished ones after 8 seconds. Job folders are in
   nothing.
 - New folder from the header makes the folder in the shown folder; from a
   folder's menu, inside that folder.
+- Copy relative path on `src/app.js` puts `src/app.js` on the clipboard; Copy
+  path puts its full path there.
+- With Claude Code running in the tab, Add to chat on a file puts
+  `@src/app.js ` in its prompt, the keyboard is in that terminal, and a
+  second later the clipboard holds what it held before.
 - Delete, then Delete again, removes a folder and what is in it; Cancel or a
   single click removes nothing.
 - With the panel closed, a Ctrl-click on `/tmp/x.txt:40` in a terminal on an

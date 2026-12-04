@@ -24,6 +24,9 @@ Ctrl+Click in a terminal or an agent's conversation, as an IDE does.
   folder to upload into it, onto a file to upload beside it.
 - **New folder, rename and delete** on any row of the tree, here or on a
   remote machine. Delete always asks first.
+- **Copy a path or add it to the chat**: right-click a file or folder (or a
+  tab) to copy its relative or full path, or to type `@path` into the agent
+  in the current tab.
 - **Edit text files** in place, here or on a remote machine: open a file,
   type, find and replace, and save with Cmd+S (Ctrl+S on Linux). Several files
   stay open in tabs. Unsaved changes are kept while
@@ -119,6 +122,8 @@ one key away. A cloned layout does not pick up later changes Herdr makes to
 | Download the file you have open | Click the download arrow in the header (it downloads the saved file, not unsaved changes) |
 | Make a folder | Click the folder-plus button in the panel header; or, inside a subfolder, open that folder's menu and click **New folder** |
 | Rename or delete | Hover the row and click **⋯**, or right-click the row, then **Rename** or **Delete** |
+| Copy a file's or folder's path | Right-click its row or its tab, then **Copy relative path** (from the shown folder) or **Copy path** (the full path) |
+| Add a file or folder to the chat | Right-click its row or its tab, then **Add to chat** |
 | Open a file named in a terminal | Ctrl+Click the path (Cmd+Click on macOS) |
 | Open a URL shown in a terminal | Ctrl+Click it |
 | Cancel a running transfer | Click the ✕ on its line in the strip at the bottom |
@@ -207,6 +212,27 @@ use JavaScript regular expressions, with `^` and `$` matching at each line.
 Read-only files can be searched but not replaced.
 
 There are no multiple cursors, autocomplete or new-file action yet.
+
+### Paths and the chat
+
+Right-click a row of the tree, or an open file's tab, for its menu:
+
+- **Copy relative path** copies the path from the shown folder, such as
+  `src/app.js`. That folder is the one the terminal beside the panel is in, so
+  an agent there reads the path the same way. The shown folder itself is `.`.
+- **Copy path** copies the full path. For a folder on a remote machine that
+  is the path on that machine.
+- **Add to chat** types `@src/app.js ` into the agent in the current tab and
+  moves the keyboard there, so you can keep typing your message. Claude Code,
+  Codex and most other agents read `@path` as the file or folder to look at. A
+  path with spaces is quoted: `@"my notes.md"`. Nothing is sent: the text goes
+  where you type, and you press Enter when you are ready.
+
+**Add to chat** picks the agent you focused last in the current tab. With no
+agent in the tab, it types into the focused terminal. Herdr cannot type text
+into a terminal directly, so the mod pastes it: it puts the text on the
+clipboard, pastes, then puts back what the clipboard held half a second later.
+An image on the clipboard is not put back.
 
 ## Ctrl+Click in terminals
 
@@ -298,7 +324,7 @@ can read and run by hand. Link handling is in
 - Unsaved changes live in memory and are lost when Herdr quits.
 - One item per download. Uploads take many files at once.
 - The Herdr app on Windows cannot transfer, rename, delete or make folders
-  (see Requirements).
+  (see Requirements). Copying paths and Add to chat work there.
 - Drag and drop is implemented with Herdr's `on_drop` but has not been covered
   by the automated checks that the buttons went through.
 - Downloading a huge folder (`node_modules`, build output) takes as long as you
