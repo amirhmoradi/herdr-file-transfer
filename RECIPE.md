@@ -5,7 +5,7 @@ the terminal they are in, on this computer or on another machine, and moves
 files between their computer and that folder: buttons in the header and on
 each row, drag and drop onto the tree, and a strip at the bottom that shows
 each transfer's progress. Rows can also be renamed and deleted and folders
-made. A Ctrl-click on a path in a terminal opens that file in the panel; on a
+made, and text files edited and saved in place, here or on the machine. A Ctrl-click on a path in a terminal opens that file in the panel; on a
 URL, the browser.
 
 ![File Transfer](preview.png)
@@ -20,7 +20,10 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
   icon buttons, new folder, upload, download, 13px icons in `muted`, `raised` fill on
   hover, each with a tooltip. While a file is previewed the header starts with
   a "←" back control, shows the file's path instead of the folder's name, and
-  keeps only the download button. A previewed file outside the shown folder
+  keeps only the download button. With unsaved changes a ● (10px, `accent`,
+  tooltip "Unsaved changes") follows the path, then a save button ("Save
+  (⌘S)" on macOS, "Save (Ctrl+S)" elsewhere), a braille spinner in its place
+  while saving. A previewed file outside the shown folder
   shows "…/" and the last two parts of its path, with the whole path as a
   tooltip.
 - **Tree**, fills the rest and scrolls. Rows are 28px, 7px corners, `hover`
@@ -29,15 +32,22 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
   A git mark sits at the right of a changed row: `A` in `ansi2`, `D` and `U`
   in `ansi1`, `M` in `blocked`. The row under the pointer also shows its
   action buttons at the far right: upload (folders only), download and "⋯".
-- **Preview**, in place of the tree when a file is open: a read-only code view
-  with line numbers and syntax colors from the theme.
+  A file with unsaved changes has a ● in `accent` after its name.
+- **Editor**, in place of the tree when a file is open: a code editor with
+  line numbers and syntax colors from the theme. A file that cannot be saved
+  safely is read-only, with one 11px `dim` line under it, 1px `border` above:
+  "Read-only · too large to edit here" or "Read-only · not valid UTF-8".
 - **Question bar**, only while there is something to decide. 1px `border`
   above, `surface` fill, 10px padding: one line of 12px text, then
   right-aligned 26px buttons. "Upload into <folder>" has Cancel, Folder… and
   Files… (Files… is the primary button: `solid` fill, `solid_foreground`
   text). "<name> is already in <folder>. Replace?" has Cancel and Replace. A row's
   menu shows the row's name with Cancel, New folder (folders only), Rename
-  and Delete, all plain buttons. "Rename <name>" and "New folder in <folder>"
+  and Delete, all plain buttons. "Save your changes to "<name>"?" has Cancel,
+  Discard and Save. ""<name>" changed on disk since you opened it. Keep your
+  version or the one on disk?" has Cancel, Use the disk's and Keep mine.
+  "Cannot save "<name>"" shows the error and has Cancel and Try again.
+  "Rename <name>" and "New folder in <folder>"
   add a 30px text input (`background` fill, 1px `accent` border) above Cancel
   and a primary Rename or Create; an error shows under the input in 11px
   `ansi1`. "Delete "<name>" and everything in it? This cannot be undone." has
@@ -54,7 +64,19 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
 - The panel follows the focused pane: its folder and its machine. Opened as a
   pane itself, it keeps showing the folder of the terminal that was focused
   before it. Agent statuses are not shown; this mod does not look at agents.
-- Clicking a folder row opens or closes it. Clicking a file row previews it.
+- Clicking a folder row opens or closes it. Clicking a file row opens it in
+  the editor.
+- Typing in the editor keeps the text as a draft, shared by every copy of the
+  panel and kept across a reload of the mod, keyed by machine and absolute
+  path; back at the original text, the draft goes. Opening the file again
+  shows the draft. Cmd-S (Ctrl-S on Linux and Windows) or the save button
+  writes it. Indentation (tabs, 2 or 4 spaces) is guessed from the file, and a
+  file with CRLF line endings is saved with CRLF.
+- A save first checks that the file is still the text it was opened with. If
+  not, the question bar asks: Keep mine saves over it, Use the disk's drops
+  the draft and opens the file again. After a save the tree reloads.
+- "←" with unsaved changes asks Save, Discard or Cancel; Save goes back once
+  it has saved.
 - Header upload, or a folder row's upload: the question bar asks Files… or
   Folder…, then the system picker opens (several files, or one folder).
 - Dropping files or folders from the desktop onto a folder row uploads into
@@ -95,12 +117,13 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
   <folder>") or fails (with the error).
 - After an upload, the tree reloads at once.
 - Hovering a transfer's name shows where it goes and the method.
-- On Windows the buttons and drops are off; the tree and previews still work.
+- On Windows the transfer buttons and drops are off; the tree and the
+  editor still work.
 
 ## Built from
 
 One mod, `mods/file-transfer/`, started as a copy of Herdr's shipped `files`
-mod (tree, previews, git marks, refresh timing are its code, unchanged).
+mod (tree, git marks, refresh timing are its code, unchanged).
 
 - `mod.json`: `{ "place": "none", "title": "File Transfer", "palette": [...],
   "link_handlers": [...] }` with one palette entry, "File Transfer: open
@@ -111,7 +134,7 @@ mod (tree, previews, git marks, refresh timing are its code, unchanged).
 - `main.js`: the view. Props: `method` (`"rsync" | "ssh" | "hc"`, optional)
   forces how files travel.
 - `transfer.sh`: a POSIX `sh` worker that runs on this computer.
-- Icons: `upload.svg`, `download.svg`, `close.svg`, `more.svg`,
+- Icons: `upload.svg`, `download.svg`, `close.svg`, `more.svg`, `save.svg`,
   `folder-plus.svg`, `file.svg`, `folder.svg`,
   `chevron-right.svg`, `chevron-down.svg` (Lucide, 24px viewBox, stroke 2).
 
@@ -121,7 +144,7 @@ in the clone give the block with id `files` the content
 button still opens it.
 
 `herdr` functions: `spaces`, `panes`, `focused`, `window`, `theme`, `settings`,
-`props`, `exec`, `hc`, `readTextFile`, `watchFolder`, `home`, `appHome`,
+`props`, `exec`, `hc`, `readTextFile`, `writeTextFile`, `watchFolder`, `home`, `appHome`,
 `pickFiles`, `pickFolder`, `notify`, `shared`; in `link.js`: `exec`, `run`,
 `panes`, `layout`, `setShared`. Elements: `div`, `svg`, `h_flex`, `v_flex`,
 `Editor`/`EditorState`, `Input`/`InputState`, with `.on_drop`, `.on_hover`,
@@ -213,7 +236,23 @@ and drops finished ones after 8 seconds. Job folders are in
 - Build the question bar's buttons by reassigning (`buttons =
   buttons.child(...)`), not by calling `.child` for its side effect.
 - Esc reaches the question bar only while its input has the keyboard.
-- `set_selected_range` on the preview's `EditorState` is what scrolls to the
+- `writeTextFile` works on this computer only. On a machine, save with
+  `exec("sh", ...)`: `exec` has no stdin, so pass the text as arguments, at
+  most 32,768 UTF-16 units each (Linux refuses one argument over 128 KiB), not
+  splitting a surrogate pair, appended with `printf "%s" "$2" >>"$1"` to a
+  `mktemp` file, then `cat` it over the target (keeps owner, mode and links)
+  and read the file back to compare.
+- `writeTextFile(path, text, expected)` rejects when the file is no longer
+  `expected`; read the file again to tell that from other errors. Overwrite
+  passes what is on disk now as `expected`.
+- `readTextFile` turns invalid UTF-8 into U+FFFD. Saving that text would
+  change the file's bytes, so such files are read-only.
+- Cmd-S: `on_key_down` on the panel's root sees keys while the editor holds
+  the keyboard; compare `e.keystroke` with `"cmd-s"`, which means Ctrl-S on
+  Linux and Windows. No `keys.json` entry is needed.
+- Keep drafts on the `globalThis` store, not on the view: the view is made
+  again on reload and when the shown folder changes.
+- `set_selected_range` on the editor's `EditorState` is what scrolls to the
   line; there is no scroll call.
 - The mod's folder name is the constant `MOD` at the top of `main.js` and of
   `link.js`. Icons, `transfer.sh` and the layout block are found through it; change it if
@@ -250,5 +289,13 @@ and drops finished ones after 8 seconds. Job folders are in
   ssh machine opens the panel on that file with line 40 in view; on
   `sub/file.txt`, the file is previewed and "←" shows `sub` opened; on
   `https://example.com`, the browser opens it.
+- Opening a text file, typing and pressing Cmd-S (Ctrl-S on Linux) saves it,
+  locally and on an ssh machine; `cat` on the machine shows the new text, and
+  its mode and owner are unchanged. A file with CRLF endings keeps them.
+- Typing, going to another terminal and back: the file reopens with the edits
+  and its row shows ●. "←" then asks; Discard brings back the file on disk.
+- Changing the file in a terminal after opening it, then saving, asks Keep
+  mine or Use the disk's; each does what it says.
+- A file with invalid UTF-8 opens read-only with the note under it.
 - Opened with the palette entry, the pane shows the folder of the terminal
   beside it.

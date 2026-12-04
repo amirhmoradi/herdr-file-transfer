@@ -1,15 +1,16 @@
 # File Transfer for Herdr
 
-Upload, download and file management for [Herdr](https://herdr.dev)'s Files
-panel, and Ctrl+Click on a path in a terminal to open it there.
+Upload, download, file management and text editing for
+[Herdr](https://herdr.dev)'s Files panel, and Ctrl+Click on a path in a
+terminal to open it there.
 
 Herdr's built-in Files panel browses the folder of the terminal you are in, on
 this computer or on a remote machine, but it cannot move files between the two.
 This mod is that same panel with transfers added: pick files or folders on your
 computer and send them into any folder of the tree, or download any file or
 folder of the tree to a folder you pick. It also creates folders, renames and
-deletes, and opens the files and URLs you Ctrl+Click in a terminal or an agent's
-conversation, as an IDE does.
+deletes, edits and saves text files, and opens the files and URLs you
+Ctrl+Click in a terminal or an agent's conversation, as an IDE does.
 
 ![File Transfer](preview.png)
 
@@ -23,6 +24,10 @@ conversation, as an IDE does.
   folder to upload into it, onto a file to upload beside it.
 - **New folder, rename and delete** on any row of the tree, here or on a
   remote machine. Delete always asks first.
+- **Edit text files** in place, here or on a remote machine: open a file,
+  type, and save with Cmd+S (Ctrl+S on Linux). Unsaved changes are kept while
+  you look elsewhere, and a file changed on disk is never overwritten without
+  asking.
 - **Ctrl+Click a path** (Cmd+Click on macOS) in a terminal or an agent's
   conversation to open the file in the panel, at the line the text names
   (`src/app.py:42`). The file can be anywhere on the terminal's machine, such
@@ -37,7 +42,7 @@ conversation, as an IDE does.
 - Transfers run detached, so they are not cut off by the 10 minute limit on a
   mod's commands, and they keep running if the panel reloads.
 
-Everything else is Herdr's Files panel: lazy tree, git marks, read-only previews.
+Everything else is Herdr's Files panel: lazy tree, git marks, syntax colors.
 
 ## Requirements
 
@@ -47,7 +52,7 @@ Everything else is Herdr's Files panel: lazy tree, git marks, read-only previews
 | The remote machine | A Unix-like system with `sh` and `tar`. `rsync` 3.0 or newer is optional. |
 
 A Herdr app running on **Windows is not supported yet**: the panel still
-browses and previews, but the transfer buttons are hidden.
+browses and edits files, but the transfer buttons are hidden.
 
 Tested with Herdr app 0.1.18 and herdr-core 0.1.23 on Linux, against a Coder workspace.
 
@@ -101,7 +106,10 @@ one key away. A cloned layout does not pick up later changes Herdr makes to
 | Upload by dragging | Drop files or folders from your desktop onto the tree or onto a row |
 | Download a file or folder | Hover its row and click the download arrow, then pick where it goes |
 | Download the whole shown folder | Click the download arrow in the panel header |
-| Download the file you are previewing | Click the download arrow in the header of the preview |
+| Edit a file | Click its row, then type in it |
+| Save the file you are editing | Cmd+S (Ctrl+S on Linux), or the save button that appears in the header |
+| Drop your changes | **←**, then **Discard** |
+| Download the file you have open | Click the download arrow in the header (it downloads the saved file, not unsaved changes) |
 | Make a folder | Click the folder-plus button in the panel header; or, inside a subfolder, open that folder's menu and click **New folder** |
 | Rename or delete | Hover the row and click **⋯**, or right-click the row, then **Rename** or **Delete** |
 | Open a file named in a terminal | Ctrl+Click the path (Cmd+Click on macOS) |
@@ -121,6 +129,36 @@ refused, never overwritten. **Delete is permanent**: it runs `rm -rf` on the
 item, there is no trash, and a folder goes with everything in it. The panel
 always shows what will be deleted and waits for a second click.
 
+## Editing files
+
+Clicking a file opens it in an editor with line numbers, syntax colors and the
+file's own indentation (tabs or 2 or 4 spaces, guessed from the file). It works
+like a basic code editor: undo, select, copy and paste, Tab to indent.
+
+- **Saving**: Cmd+S (Ctrl+S on Linux and Windows) while the editor has the
+  keyboard, or the save button in the header. A ● in the header, and on the
+  file's row in the tree, means there are unsaved changes. Line endings stay
+  as the file had them (CRLF stays CRLF).
+- **Unsaved changes are kept** while Herdr runs: switching to another
+  terminal, opening another file or a reload of the mod does not lose them,
+  and the file reopens with them. **←** with unsaved changes asks **Save**,
+  **Discard** or **Cancel**. Quitting Herdr loses them.
+- **Changed on disk**: before writing, the panel checks the file is still as
+  it was when you opened it. If something else changed it (a `git pull`, an
+  agent, another editor), it asks: **Keep mine** overwrites it with your
+  version, **Use the disk's** drops your changes and shows the new file.
+- **On a remote machine** the file is written through herdr-core: your text
+  goes to a temporary file under the machine's `$TMPDIR` (or `/tmp`), which is
+  then copied over the file, so its owner, permissions and links stay as they
+  were. The file is read back afterwards to confirm it saved.
+- **Read-only files**: files over 400,000 characters and files that are not
+  valid UTF-8 open read-only, with a note at the bottom saying why: saving them
+  here would cut them off or damage them. Binary files and files over 1 MiB
+  have no preview at all.
+
+There is no find and replace, multiple cursors, autocomplete or new-file
+action yet.
+
 ## Ctrl+Click in terminals
 
 ![Ctrl+Click on a path opens it in the panel](link.png)
@@ -129,10 +167,10 @@ Herdr finds the paths and URLs in terminal text; this mod decides what a
 Ctrl+Click on one does. It works the same in a shell and in an agent's
 conversation, on this computer and on remote machines.
 
-- **A file** opens in the panel as a read-only preview, and the panel comes
+- **A file** opens in the panel's editor, and the panel comes
   into view if it was closed. A relative path is read from the terminal's
   current folder, `~` is the home folder on the terminal's machine. With a
-  line (`file.py:42`, `file.py:42:7`, `file.py#L42`) the preview opens at that
+  line (`file.py:42`, `file.py:42:7`, `file.py#L42`) the editor opens at that
   line. A file inside the shown folder also opens the folders above it in the
   tree, so **←** shows where it is. A file outside it shows the end of its
   path in the header; hover it for the whole path.
@@ -187,6 +225,8 @@ A Herdr mod is trusted code. This one:
 - runs `sh`, `tar` and, with rsync, `rsync --server` on the remote machine;
 - runs `mkdir`, `mv` and `rm -rf` where the shown folder is, only on the item
   you named and, for delete, only after you confirm;
+- writes a file you edit when you save it; on a remote machine through `sh`,
+  `mktemp`, `printf` and `cat`, with a temporary file it deletes afterwards;
 - runs `xdg-open` or `open` with a URL you Ctrl+Clicked;
 - reads the files you choose to upload and writes into the folders you choose;
 - keeps a log for each running transfer under
@@ -202,7 +242,10 @@ can read and run by hand. Link handling is in
 ## Limits
 
 - No move, copy or new-file actions, and no trash: delete is permanent.
-- Previews are read-only. Files over 1 MiB and binary files have no preview.
+- Editing is basic: no find and replace, no new file. Files over 400,000
+  characters or not valid UTF-8 are read-only; files over 1 MiB and binary
+  files have no preview.
+- Unsaved changes live in memory and are lost when Herdr quits.
 - One item per download. Uploads take many files at once.
 - The Herdr app on Windows cannot transfer, rename, delete or make folders
   (see Requirements).
@@ -258,7 +301,7 @@ format Herdr uses for shared mods.
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-The tree, previews and git marks are derived from the `files` mod that ships
+The tree, editor and git marks are derived from the `files` mod that ships
 with Herdr. Icons are from [Lucide](https://lucide.dev) (ISC).
 
 This is a community mod. It is not made or endorsed by the makers of Herdr.
