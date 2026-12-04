@@ -1,6 +1,6 @@
 // File Transfer: Herdr's Files panel (a lazy file browser for the focused pane's
-// folder, with bounded read-only previews) plus upload and download, new
-// folder, rename and delete. Files move between this computer and the folder's
+// folder, with bounded previews) plus upload and download, new folder, rename,
+// delete, and editing text files in place. Files move between this computer and the folder's
 // machine through transfer.sh, which sits next to this file: rsync over ssh,
 // tar over ssh, or herdr-core itself. link.js sends Ctrl-clicked terminal
 // paths here to be previewed.
@@ -8,14 +8,20 @@
 // Derived from the `files` mod shipped with Herdr. Apache-2.0.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, Input, InputState } from "gpui-base";
-import { spaces, panes, focused, exec, hc, readTextFile, watchFolder, theme, settings, window, home, appHome, pickFiles, pickFolder, notify, props, shared } from "herdr";
+import { spaces, panes, focused, exec, hc, readTextFile, writeTextFile, watchFolder, theme, settings, window, home, appHome, pickFiles, pickFolder, notify, props, shared } from "herdr";
 
 // The folder this mod is installed as: mods/<MOD>/. Change it if you rename the folder.
 const MOD = "file-transfer";
 const script = () => `${appHome()}/mods/${MOD}/transfer.sh`;
 const icon = name => `mods/${MOD}/${name}.svg`;
-// Transfers outlive a reload of this file and are shared by every copy of the mod.
-const store = () => globalThis[Symbol.for("herdr-file-transfer.v1")] ??= { jobs: [], methods: new Map(), seq: 0 };
+// Transfers and unsaved edits outlive a reload of this file and are shared by every copy of the mod.
+const store = () => {
+  const s = globalThis[Symbol.for("herdr-file-transfer.v1")] ??= { jobs: [], methods: new Map(), seq: 0 };
+  s.drafts ??= new Map();
+  return s;
+};
+// Unsaved edits: JSON [machine, absolute path] -> { text, original }.
+const draftKey = (on, path) => JSON.stringify([on ?? null, path]);
 const base = path => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
 // How many transfers the panel lists at once.
 const SHOWN = 4;
@@ -31,6 +37,57 @@ const DELETE = 'rm -rf -- "$1"';
 const OPEN = "file-transfer.open";
 const isAbs = path => /^(\/|[A-Za-z]:[\\/])/.test(path);
 const EXISTS = 'd=$1; shift; for n; do if [ -e "$d/$n" ] || [ -L "$d/$n" ]; then printf "%s\\n" "$n"; fi; done';
+
+// Saving on a machine: exec has no stdin, so the text goes as arguments, in
+// pieces well under Linux's 128 KiB limit on one argument, into a temporary
+// file that is then copied over the target. Copying (not moving) keeps the
+// file's owner, mode and links.
+const SAVE_TMP = 'mktemp "${TMPDIR:-/tmp}/herdr-file-transfer-save.XXXXXX"';
+const SAVE_APPEND = 'printf "%s" "$2" >>"$1"';
+const SAVE_COPY = 'cat -- "$1" >"$2"; rc=$?; rm -f -- "$1"; exit $rc';
+const SAVE_DROP = 'rm -f -- "$1"';
+const PIECE = 32768; // UTF-16 units: at most 96 KiB of UTF-8.
+const STALE = "changed on disk";
+
+// Writes text to a file whose content was `expected` when it was opened.
+// Rejects with an error whose message includes STALE if it changed since.
+async function writeText(path, text, expected, on) {
+  if (!on) {
+    try { await writeTextFile(path, text, expected); }
+    catch (e) {
+      if ((await readTextFile(path).catch(() => expected)) !== expected) throw new Error(`The file ${STALE} since it was opened`);
+      throw e;
+    }
+    return;
+  }
+  if ((await readTextFile(path, { on })) !== expected) throw new Error(`The file ${STALE} since it was opened`);
+  const run = async (script, args) => {
+    const r = await exec("sh", ["-c", script, "file-transfer", ...args], { on, timeout: 120000 });
+    if (r.code !== 0) throw new Error(r.stderr.trim() || `Cannot save (exit code ${r.code})`);
+    return r.stdout.trim();
+  };
+  const tmp = await run(SAVE_TMP, []);
+  if (!tmp.includes("herdr-file-transfer-save.")) throw new Error(`Unexpected answer from the machine: ${tmp}`);
+  try {
+    for (let at = 0; at < text.length;) {
+      let end = Math.min(text.length, at + PIECE);
+      // Never split a surrogate pair between two pieces.
+      if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+      await run(SAVE_APPEND, [tmp, text.slice(at, end)]);
+      at = end;
+    }
+  } catch (e) { exec("sh", ["-c", SAVE_DROP, "file-transfer", tmp], { on }).catch(() => {}); throw e; }
+  await run(SAVE_COPY, [tmp, path]);
+  if ((await readTextFile(path, { on })) !== text) throw new Error("The saved file does not match: save again");
+}
+
+// Spaces per indent and tabs, as the file already does it.
+function indentOf(text) {
+  const lines = text.split("\n", 2000);
+  if (lines.filter(l => l.startsWith("\t")).length > lines.filter(l => /^ {2}/.test(l)).length) return { tab_size: 4, hard_tabs: true };
+  const widths = lines.map(l => /^( +)\S/.exec(l)?.[1].length).filter(Boolean);
+  return { tab_size: widths.length && widths.every(w => w % 4 === 0) ? 4 : 2, hard_tabs: false };
+}
 
 // The names already taken in a folder, here (on: null) or on a machine.
 async function existing(dir, names, on) {
@@ -551,20 +608,28 @@ export default class FileTransfer extends View {
   }
 
   // path: of the tree, or absolute for a file outside it (then `on` is its machine).
+  // A text file opens in an editor; edits are kept as a draft until saved or discarded.
   show(path, cx, { on = this.on, line } = {}) {
     this.code?.release(); this.code = null; this.file = path; this.fileOn = on; this.fileError = null;
+    this.original = null; this.readonly = null; this.saving = false;
     if (!path || !cx) return;
-    const context = this.context, target = this.full(path);
+    const context = this.context, target = this.full(path), id = draftKey(on, target);
     cx.spawn(async cx => {
       try {
-        const text = await readTextFile(target, { on });
+        const draft = store().drafts.get(id);
+        const disk = draft ? draft.original : await readTextFile(target, { on });
         if (this.file !== path || !this.current(context)) return;
-        if (text === null) { this.fileError = "This file is no longer available"; return; }
-        if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
-        const t = theme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
-        this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: true,
+        if (disk === null) { this.fileError = "This file is no longer available"; return; }
+        if (disk.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
+        // Saving these would damage them, so they are only shown.
+        this.readonly = disk.length > 400000 ? "Read-only · too large to edit here"
+          : disk.includes("�") ? "Read-only · not valid UTF-8" : null;
+        const text = draft?.text ?? disk, t = theme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
+        this.original = disk;
+        this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: Boolean(this.readonly), ...indentOf(text),
           value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
+        this.code.on("change", (_e, cx) => { if (this.file === path) this.edited(id, cx); });
         if (line >= 1 && text) {
           // Select the line a terminal link named (path:line), which also brings it into view.
           const lines = text.split("\n"), at = Math.min(line, lines.length) - 1;
@@ -574,6 +639,64 @@ export default class FileTransfer extends View {
       } catch { if (this.file === path && this.current(context)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
       finally { cx.notify(); }
     });
+  }
+
+  // The editor's text as it would be saved. Line endings stay as the file had them.
+  text() {
+    const value = this.code.value();
+    return /\r\n/.test(this.original) && !value.includes("\r") ? value.replace(/\n/g, "\r\n") : value;
+  }
+
+  edited(id, cx) {
+    const drafts = store().drafts, text = this.text();
+    if (text === this.original) drafts.delete(id);
+    else drafts.set(id, { text, original: this.original });
+    cx.notify();
+  }
+
+  dirty() { return Boolean(this.file && this.original !== null && store().drafts.has(draftKey(this.fileOn, this.full(this.file)))); }
+
+  save(cx, { force = false, then } = {}) {
+    if (!this.code || this.readonly || this.saving || !this.dirty()) { if (!this.dirty()) then?.(cx); return; }
+    const path = this.file, on = this.fileOn, target = this.full(path), id = draftKey(on, target);
+    const text = this.text(), context = this.context;
+    this.saving = true;
+    if (this.ask?.kind === "stale" || this.ask?.kind === "unsaved") this.closeAsk();
+    cx.spawn(async cx => {
+      try {
+        // Overwrite: compare against what is there now, so only this one save ignores the change.
+        const expected = force ? await readTextFile(target, { on }) : this.original;
+        await writeText(target, text, expected, on);
+        const drafts = store().drafts;
+        if (drafts.get(id)?.text === text) drafts.delete(id);
+        else if (drafts.has(id)) drafts.get(id).original = text;
+        if (this.file === path) this.original = text;
+        if (this.context === context) { context.catchUp = true; this.refresh(cx); }
+        then?.(cx);
+      } catch (e) {
+        const message = String(e?.message ?? e).slice(0, 300);
+        if (this.file !== path) notify({ title: `Cannot save ${base(path)}`, body: message, level: "error" });
+        else if (message.includes(STALE)) this.ask = { kind: "stale", text: `"${base(path)}" ${STALE} since you opened it. Keep your version or the one on disk?` };
+        else this.ask = { kind: "save-error", text: `Cannot save "${base(path)}"`, error: message };
+      } finally { if (this.file === path) this.saving = false; cx.notify(); }
+    });
+    cx.notify();
+  }
+
+  // Drops the edits and shows the file as it is on disk.
+  revert(cx) {
+    if (!this.file) return;
+    store().drafts.delete(draftKey(this.fileOn, this.full(this.file)));
+    this.closeAsk();
+    this.show(this.file, cx, { on: this.fileOn });
+    cx.notify();
+  }
+
+  // Back to the tree; with unsaved edits, asks first.
+  back(cx) {
+    if (this.dirty()) { this.closeAsk(); this.ask = { kind: "unsaved", text: `Save your changes to "${base(this.file)}"?` }; }
+    else { this.closeAsk(); this.show(null); }
+    cx.notify();
   }
 
   rows(prefix, depth, out, t) {
@@ -591,6 +714,7 @@ export default class FileTransfer extends View {
         .child(entry.dir ? svg(`mods/${MOD}/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/${MOD}/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
+        .when(!entry.dir && store().drafts.has(draftKey(this.on, `${this.root}/${path}`)), el => el.child(div().id(`draft-${path}`).text_size(10).text_color(t.accent).tooltip("Unsaved changes").child("●")))
         .when(Boolean(mark), el => el.child(div().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark)))
         .when(hovered && entry.dir, el => el.child(this.button(`up-${path}`, "upload", `Upload into ${entry.name}`, t, cx => this.askUpload(path, cx))))
         .when(hovered, el => el.child(this.button(`down-${path}`, "download", `Download ${entry.name}`, t, cx => this.download(path, cx)))
@@ -631,6 +755,13 @@ export default class FileTransfer extends View {
       .when(ask.dir, el => el.child(choice("ask-mkdir", "New folder", false, cx => this.askName({ kind: "mkdir", path: ask.path, text: `New folder in ${ask.name}` }, "", cx))))
       .child(choice("ask-rename", "Rename", false, cx => this.askName({ kind: "rename", path: ask.path, dir: ask.dir, text: `Rename ${ask.name}` }, ask.name, cx)))
       .child(choice("ask-delete", "Delete", false, cx => this.askDelete(ask.path, ask.dir, cx)));
+    else if (ask.kind === "unsaved") buttons = buttons
+      .child(choice("ask-discard", "Discard", false, cx => { store().drafts.delete(draftKey(this.fileOn, this.full(this.file))); this.closeAsk(); this.show(null); cx.notify(); }))
+      .child(choice("ask-save-leave", "Save", true, cx => this.save(cx, { then: cx => { this.closeAsk(); this.show(null); cx.notify(); } })));
+    else if (ask.kind === "stale") buttons = buttons
+      .child(choice("ask-reload", "Use the disk's", false, cx => this.revert(cx)))
+      .child(choice("ask-overwrite", "Keep mine", true, cx => this.save(cx, { force: true })));
+    else if (ask.kind === "save-error") buttons = buttons.child(choice("ask-retry", "Try again", true, cx => { this.closeAsk(); this.save(cx); }));
     else if (ask.kind === "delete") buttons = buttons.child(choice("ask-delete-yes", busy ? "Deleting…" : "Delete", "danger", cx => this.act(ask, DELETE, [ask.target], () => this.moved(ask.path, null), cx)));
     else buttons = buttons.child(choice("ask-save", busy ? "Working…" : ask.kind === "mkdir" ? "Create" : "Rename", true, cx => this.submitName(cx)));
     return v_flex().id("ask").flex_none().p(10).gap(8).border_t(1).border_color(t.border).bg(t.surface)
@@ -672,14 +803,22 @@ export default class FileTransfer extends View {
     const shownFile = this.file && isAbs(this.file) ? `…/${this.file.split(/[\\/]/).slice(-2).join("/")}` : this.file;
     const font = this.code ? settings() : null;
     const jobs = store().jobs, can = this.canTransfer() && Boolean(this.root);
+    const dirty = this.dirty(), editing = Boolean(this.code) && !this.readonly;
+    const saveKey = window()?.platform === "macos" ? "⌘S" : "Ctrl+S";
     return v_flex().id("file-transfer").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
       .on_size_change((size, cx) => { const width = size.width / (Number(settings().zoom) || 1); if (width !== this.width) { this.width = width; cx.notify(); } })
+      // "cmd" is the platform key everywhere: Cmd+S on macOS, Ctrl+S elsewhere.
+      .on_key_down((e, cx) => { if (this.file && e.keystroke === "cmd-s") { cx.stop_propagation(); this.save(cx); } })
       .child(h_flex().h(42).flex_none().pl(14).pr(10).gap(8).items_center().border_b(1).border_color(t.border)
-        .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
+        .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => this.back(cx)).child("←")))
         .child(div().font_semibold().child("Files"))
         .child(div().id("files-where").flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim)
           .when(Boolean(this.file), el => el.tooltip(this.full(this.file) ?? ""))
           .child(shownFile ?? this.root?.split(/[\\/]/).pop() ?? ""))
+        .when(dirty, el => el.child(div().id("files-dirty").flex_none().text_size(10).text_color(t.accent).tooltip("Unsaved changes").child("●")))
+        .when(editing && (dirty || this.saving), el => el.child(this.saving
+          ? div().flex_none().w(22).text_color(t.dim).frames(SPIN, 90)
+          : this.button("head-save", "save", `Save (${saveKey})`, t, cx => this.save(cx))))
         .when(can, el => el.child(h_flex().flex_none().gap(2)
           .when(!this.file, el => el
             .child(this.button("head-mkdir", "folder-plus", "New folder", t, cx => this.askName({ kind: "mkdir", path: "", text: `New folder in ${base(this.root) || "/"}` }, "", cx)))
@@ -693,6 +832,7 @@ export default class FileTransfer extends View {
       .when(Boolean(this.file), el => el.child(this.code
         ? Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0)
         : div().flex_1().min_h(0).p(12).text_color(t.dim).child(this.fileError || "Loading file…")))
+      .when(Boolean(this.code && this.readonly), el => el.child(div().flex_none().px(12).py(5).border_t(1).border_color(t.border).text_size(11).text_color(t.dim).child(this.readonly)))
       .when(Boolean(this.ask), el => el.child(this.askBar(t)))
       .when(jobs.length > 0, el => el.child(v_flex().id("transfers").flex_none().py(4).border_t(1).border_color(t.border)
         .children(jobs.slice(0, SHOWN).map(job => this.jobRow(job, t)))
