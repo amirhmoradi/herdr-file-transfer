@@ -89,6 +89,19 @@ function indentOf(text) {
   return { tab_size: widths.length && widths.every(w => w % 4 === 0) ? 4 : 2, hard_tabs: false };
 }
 
+// Find: the most matches counted, and the search as a RegExp (null for no query).
+const MAX_MATCHES = 10000;
+function pattern(find, flags = "g") {
+  const query = find.query.value();
+  if (!query) return null;
+  let source = find.regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (find.word) source = `\\b(?:${source})\\b`;
+  return new RegExp(source, `${flags}m${find.case ? "" : "i"}`);
+}
+// A regular expression's replacement: $&, $1, $<name>, $$, and \n, \t, \\.
+const expand = (m, repl) => repl.replace(/\$(\$|&|\d{1,2}|<([^>]*)>)|\\([nt\\])/g, (s, k, name, esc) =>
+  esc ? { n: "\n", t: "\t", "\\": "\\" }[esc] : k === "$" ? "$" : k === "&" ? m[0] : name !== undefined ? m.groups?.[name] ?? "" : m[Number(k)] ?? s);
+
 // The names already taken in a folder, here (on: null) or on a machine.
 async function existing(dir, names, on) {
   const r = await exec("sh", ["-c", EXISTS, "exists", dir, ...names], { on });
@@ -636,6 +649,7 @@ export default class FileTransfer extends View {
           const start = lines.slice(0, at).reduce((n, l) => n + l.length + 1, 0);
           this.code.set_selected_range({ start, end: start + lines[at].length });
         }
+        if (this.find) { if (this.readonly) this.find.replace = false; this.search(null); }
       } catch { if (this.file === path && this.current(context)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
       finally { cx.notify(); }
     });
@@ -651,7 +665,160 @@ export default class FileTransfer extends View {
     const drafts = store().drafts, text = this.text();
     if (text === this.original) drafts.delete(id);
     else drafts.set(id, { text, original: this.original });
+    if (this.find) this.search(null);
     cx.notify();
+  }
+
+  // ---- find and replace ---------------------------------------------------
+
+  // Opens the find bar (with the replace row when `replace`). A selection on
+  // one line becomes the search, as in VS Code.
+  openFind(replace, cx) {
+    if (!this.code) return;
+    const f = this.find ??= this.newFind();
+    f.replace = replace && !this.readonly;
+    const r = this.code.selected_range(), selected = this.code.value().slice(r.start, r.end);
+    if (selected && !selected.includes("\n")) f.query.set_value(selected);
+    f.origin = r.start;
+    const field = f.replace && f.query.value() ? f.repl : f.query;
+    field.set_selected_range({ start: 0, end: field.value().length });
+    field.focus();
+    this.search(cx, { reveal: true });
+  }
+
+  newFind() {
+    const f = { query: InputState.new({ placeholder: "Find" }), repl: InputState.new({ placeholder: "Replace" }),
+      replace: false, case: false, word: false, regex: false, matches: [], at: -1, error: null, note: null, origin: 0, shiftAt: 0 };
+    f.query.on("change", (_e, cx) => this.search(cx, { reveal: true }));
+    // Enter goes to the next match; Shift+Enter (seen first by the bar's key handler) to the previous one.
+    f.query.on("submit", (_e, cx) => { if (Date.now() - f.shiftAt > 100) this.go(1, cx); });
+    f.repl.on("submit", (_e, cx) => this.replaceOne(cx));
+    return f;
+  }
+
+  closeFind(cx) {
+    this.find?.query.release(); this.find?.repl.release(); this.find = null;
+    this.code?.focus();
+    cx.notify();
+  }
+
+  // Finds every match in the editor. `reveal` selects the first one from where the search began.
+  search(cx, { reveal = false } = {}) {
+    const f = this.find;
+    if (!f) return;
+    f.matches = []; f.at = -1; f.error = null; f.note = null;
+    if (this.code) {
+      let re = null;
+      try { re = pattern(f); } catch { f.error = "Invalid regular expression"; }
+      if (re) for (const m of this.code.value().matchAll(re)) {
+        if (!m[0]) continue; // An empty match cannot be selected or replaced.
+        f.matches.push({ start: m.index, end: m.index + m[0].length });
+        if (f.matches.length >= MAX_MATCHES) break;
+      }
+      const from = reveal ? f.origin : this.code.selected_range().start;
+      if (f.matches.length) f.at = Math.max(0, f.matches.findIndex(m => m.start >= from));
+      if (reveal && f.at >= 0) this.code.set_selected_range(f.matches[f.at]);
+    }
+    cx?.notify();
+  }
+
+  // The next (1) or previous (-1) match from the editor's selection, wrapping around.
+  go(step, cx) {
+    const f = this.find;
+    if (!f || !this.code || !f.matches.length) return;
+    const r = this.code.selected_range(), n = f.matches.length;
+    let i = step > 0 ? f.matches.findIndex(m => m.start >= r.end && !(m.start === r.start && m.end === r.end)) : f.matches.findLastIndex(m => m.end <= r.start);
+    if (i < 0) i = step > 0 ? 0 : n - 1;
+    f.at = i; f.note = null;
+    this.code.set_selected_range(f.matches[i]);
+    cx.notify();
+  }
+
+  // Replaces the selected match and selects the next one. With no match selected, selects one first.
+  replaceOne(cx) {
+    const f = this.find;
+    if (!f || !this.code || this.readonly || !f.matches.length) return;
+    const r = this.code.selected_range(), hit = f.matches.findIndex(m => m.start === r.start && m.end === r.end);
+    if (hit < 0) { this.go(1, cx); return; }
+    let text = f.repl.value();
+    if (f.regex) {
+      const re = pattern(f, "y");
+      re.lastIndex = r.start;
+      const m = re.exec(this.code.value());
+      if (!m) { this.search(cx); return; }
+      text = expand(m, text);
+    }
+    this.code.replace(text);
+    this.edited(draftKey(this.fileOn, this.full(this.file)), cx);
+    f.origin = r.start + text.length;
+    this.search(cx, { reveal: true });
+  }
+
+  // Replaces every match as one edit: a single Undo brings them all back.
+  replaceAll(cx) {
+    const f = this.find;
+    if (!f || !this.code || this.readonly || !f.matches.length) return;
+    const re = pattern(f), repl = f.repl.value(), before = this.code.value();
+    let count = 0;
+    const after = before.replace(re, (...a) => {
+      const groups = typeof a.at(-1) === "object" ? a.pop() : undefined;
+      a.splice(-2);
+      if (!a[0]) return "";
+      count++;
+      return f.regex ? expand(Object.assign(a, { groups }), repl) : repl;
+    });
+    if (after === before) return;
+    this.code.set_selected_range({ start: 0, end: before.length });
+    this.code.replace(after);
+    this.code.set_selected_range({ start: 0, end: 0 });
+    this.edited(draftKey(this.fileOn, this.full(this.file)), cx);
+    this.search(null);
+    f.note = `Replaced ${count}`;
+    cx.notify();
+  }
+
+  flip(option, cx) {
+    this.find[option] = !this.find[option];
+    this.search(cx, { reveal: true });
+  }
+
+  findBar(t) {
+    const f = this.find, n = f.matches.length, query = f.query.value();
+    const status = f.error ?? f.note ?? (!query ? "" : n ? `${f.at + 1} of ${n >= MAX_MATCHES ? `${MAX_MATCHES}+` : n}` : "No results");
+    const toggle = (id, label, tip, on, act) => h_flex().id(id).h(20).px(4).flex_none().items_center().rounded(4).border_1().cursor_pointer()
+      .text_size(11).border_color(on ? t.accent : t.background).bg(on ? t.raised : t.background).text_color(on ? t.foreground : t.muted)
+      .tooltip(tip).on_click((_e, cx) => { cx.stop_propagation(); act(cx); }).child(label);
+    const field = (state, id, extra) => h_flex().id(id).flex_1().min_w(0).h(26).pl(6).pr(3).gap(2).items_center().rounded(6).border_1()
+      .border_color(id === "find-query" && f.error ? t.ansi1 : t.input).bg(t.background)
+      .child(Input.new(state).flex_1().min_w(0).text_size(12).text_color(t.foreground))
+      .children(extra);
+    const text = (id, label, look, act) => h_flex().id(id).h(26).px(8).flex_none().items_center().rounded(6).border_1().cursor_pointer().text_size(12)
+      .border_color(t.input).bg(t.raised).text_color(n ? t.foreground : t.dim).hover(s => s.opacity(0.88))
+      .on_click((_e, cx) => { cx.stop_propagation(); act(cx); }).child(label);
+    const replaceKey = window()?.platform === "macos" ? "⌥⌘F" : "Ctrl+H";
+    return v_flex().id("find").flex_none().px(8).py(6).gap(6).border_b(1).border_color(t.border).bg(t.surface)
+      .on_key_down((e, cx) => {
+        if (e.keystroke === "shift-enter") { f.shiftAt = Date.now(); cx.stop_propagation(); this.go(-1, cx); }
+        else if (e.keystroke === "cmd-enter" && f.replace) { cx.stop_propagation(); this.replaceAll(cx); }
+      })
+      .child(h_flex().gap(4).items_center()
+        .when(!this.readonly, el => el.child(h_flex().id("find-more").size(20).flex_none().items_center().justify_center().rounded(4).cursor_pointer().hover(s => s.bg(t.raised))
+          .tooltip(f.replace ? "Hide replace" : `Replace (${replaceKey})`).on_click((_e, cx) => { f.replace = !f.replace; if (f.replace) f.repl.focus(); cx.notify(); })
+          .child(svg(icon(f.replace ? "chevron-down" : "chevron-right")).size(12).text_color(t.dim))))
+        .child(field(f.query, "find-query", [
+          toggle("find-case", "Aa", "Match case", f.case, cx => this.flip("case", cx)),
+          toggle("find-word", "ab", "Whole word", f.word, cx => this.flip("word", cx)),
+          toggle("find-regex", ".*", "Regular expression", f.regex, cx => this.flip("regex", cx)),
+        ]))
+        .child(div().flex_none().min_w(44).text_right().text_size(11).text_color(f.error || (query && !n) ? t.ansi1 : t.dim).child(status))
+        .child(this.button("find-prev", "arrow-up", "Previous match (Shift+Enter)", t, cx => this.go(-1, cx)))
+        .child(this.button("find-next", "arrow-down", "Next match (Enter)", t, cx => this.go(1, cx)))
+        .child(this.button("find-close", "close", "Close (Esc)", t, cx => this.closeFind(cx))))
+      .when(f.replace && !this.readonly, el => el.child(h_flex().gap(4).items_center()
+        .child(div().w(20).flex_none())
+        .child(field(f.repl, "find-repl", []))
+        .child(text("find-replace", "Replace", false, cx => this.replaceOne(cx)))
+        .child(text("find-all", "All", false, cx => this.replaceAll(cx)))));
   }
 
   dirty() { return Boolean(this.file && this.original !== null && store().drafts.has(draftKey(this.fileOn, this.full(this.file)))); }
@@ -808,7 +975,19 @@ export default class FileTransfer extends View {
     return v_flex().id("file-transfer").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
       .on_size_change((size, cx) => { const width = size.width / (Number(settings().zoom) || 1); if (width !== this.width) { this.width = width; cx.notify(); } })
       // "cmd" is the platform key everywhere: Cmd+S on macOS, Ctrl+S elsewhere.
-      .on_key_down((e, cx) => { if (this.file && e.keystroke === "cmd-s") { cx.stop_propagation(); this.save(cx); } })
+      // Find and replace use VS Code's keys: Cmd+F; Cmd+Alt+F on macOS, Ctrl+H elsewhere; Cmd+G or F3 for the next match.
+      .on_key_down((e, cx) => {
+        if (!this.file) return;
+        const k = e.keystroke, mac = window()?.platform === "macos";
+        const act = k === "cmd-s" ? () => this.save(cx)
+          : k === "cmd-f" ? () => this.openFind(false, cx)
+          : k === (mac ? "cmd-alt-f" : "cmd-h") ? () => this.openFind(true, cx)
+          : !this.find ? null
+          : k === "cmd-g" || k === "f3" ? () => this.go(1, cx)
+          : k === "cmd-shift-g" || k === "shift-f3" ? () => this.go(-1, cx)
+          : k === "escape" ? () => this.closeFind(cx) : null;
+        if (act) { cx.stop_propagation(); act(); }
+      })
       .child(h_flex().h(42).flex_none().pl(14).pr(10).gap(8).items_center().border_b(1).border_color(t.border)
         .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => this.back(cx)).child("←")))
         .child(div().font_semibold().child("Files"))
@@ -829,6 +1008,7 @@ export default class FileTransfer extends View {
         .on_drop((e, cx) => { if (Date.now() - (this.dropped ?? 0) > 200) this.upload(e.paths, "", cx); })
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
+      .when(Boolean(this.file && this.code && this.find), el => el.child(this.findBar(t)))
       .when(Boolean(this.file), el => el.child(this.code
         ? Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0)
         : div().flex_1().min_h(0).p(12).text_color(t.dim).child(this.fileError || "Loading file…")))
