@@ -8,7 +8,7 @@
 // Derived from the `files` mod shipped with Herdr. Apache-2.0.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, Input, InputState } from "gpui-base";
-import { spaces, panes, focused, exec, hc, readTextFile, writeTextFile, watchFolder, theme, settings, window, home, appHome, pickFiles, pickFolder, notify, props, shared } from "herdr";
+import { spaces, panes, focused, agents, run, exec, hc, readTextFile, writeTextFile, watchFolder, theme, settings, window, home, appHome, pickFiles, pickFolder, notify, props, shared } from "herdr";
 
 // The folder this mod is installed as: mods/<MOD>/. Change it if you rename the folder.
 const MOD = "file-transfer";
@@ -548,11 +548,43 @@ export default class FileTransfer extends View {
   closeAsk() { this.input?.release(); this.input = null; this.ask = null; }
 
   // The row's menu: what can be done with this file or folder.
-  askActions(path, dir, cx) {
-    if (!this.canTransfer() || !this.root) return;
+  // From a tab (tab: true) it only copies and adds: renaming is the tree's.
+  askActions(path, dir, cx, { tab = false } = {}) {
+    if (!this.root && !isAbs(path)) return;
     this.closeAsk();
-    this.ask = { kind: "actions", path, dir, name: base(path), text: base(path) };
+    this.ask = { kind: "actions", path, dir, tab, name: base(path), text: base(path) };
     cx.notify();
+  }
+
+  // A path of the tree as the agents beside it read it: from the folder they
+  // run in (the tree's root), or whole when it is outside it.
+  relative(path) { return isAbs(path) ? path : path || "."; }
+
+  copyPath(text, cx) {
+    cx.write_to_clipboard(text);
+    notify({ title: "Copied", body: text, level: "success", timeout: 2000 });
+    this.closeAsk(); cx.notify();
+  }
+
+  // Types "@path " into the chat of the current tab: the agent focused last
+  // there, else the focused terminal. Herdr has no way to type text into a
+  // terminal, so it goes through the clipboard, which is put back after.
+  addToChat(path, cx) {
+    const f = focused(), here = agents().filter(a => a.tab === f?.tab);
+    const agent = here.find(a => a.address === f?.terminal) ?? here.find(a => a.focused) ?? [...here].sort((a, b) => b.seq - a.seq)[0];
+    const terminal = agent?.address ?? f?.terminal;
+    this.closeAsk(); cx.notify();
+    if (!terminal) { notify({ title: "No chat to add to", body: "Open an agent or a terminal in this tab first.", level: "warning" }); return; }
+    const rel = this.relative(path), text = `@${/\s/.test(rel) ? `"${rel}"` : rel} `;
+    const before = cx.read_from_clipboard();
+    try {
+      run("pane.focus", { terminal });
+      cx.write_to_clipboard(text);
+      run("terminal.paste");
+    } catch (e) {
+      notify({ title: "Could not add to the chat", body: String(e?.message ?? e).slice(0, 300), level: "error" });
+    }
+    cx.timer.after(500, cx => { if (before !== undefined && cx.read_from_clipboard() === text) cx.write_to_clipboard(before); });
   }
 
   // Asks for a name: a new folder's (ask.kind "mkdir") or a new one for ask.path ("rename").
@@ -979,6 +1011,7 @@ export default class FileTransfer extends View {
           .tooltip(`${this.full(tab.path)}${tab.preview ? " · preview: edit or double-click to keep it open" : ""}`)
           .on_click((e, cx) => { if (e.click_count >= 2) tab.preview = false; this.closeAsk(); this.activate(tab, cx); cx.notify(); })
           .on_mouse_down("middle", (_e, cx) => { cx.stop_propagation(); this.closeTab(tab, cx); })
+          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.askActions(tab.path, false, cx, { tab: true }); })
           .on_hover((over, cx) => { if (over) this.hoverTab = tab; else if (this.hoverTab === tab) this.hoverTab = null; cx.notify(); })
           .child(div().min_w(0).truncate().when(tab.preview, el => el.italic()).child(label))
           // ● for unsaved edits, ✕ under the pointer, as in VS Code.
@@ -1010,7 +1043,7 @@ export default class FileTransfer extends View {
         .when(Boolean(mark), el => el.child(div().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark)))
         .when(hovered && entry.dir, el => el.child(this.button(`up-${path}`, "upload", `Upload into ${entry.name}`, t, cx => this.askUpload(path, cx))))
         .when(hovered, el => el.child(this.button(`down-${path}`, "download", `Download ${entry.name}`, t, cx => this.download(path, cx)))
-          .child(this.button(`more-${path}`, "more", "Rename, delete…", t, cx => this.askActions(path, entry.dir, cx)))));
+          .child(this.button(`more-${path}`, "more", "Copy path, add to chat, rename…", t, cx => this.askActions(path, entry.dir, cx)))));
       if (entry.dir && open) this.rows(path, depth + 1, out, t);
     }
     return out;
@@ -1038,15 +1071,19 @@ export default class FileTransfer extends View {
       .border_color(look === "danger" ? t.ansi1 : look ? t.solid : t.input).bg(look === "danger" ? t.ansi1 : look ? t.solid : t.raised)
       .text_color(look === "danger" ? t.background : look ? t.solid_foreground : t.foreground)
       .hover(s => s.opacity(0.88)).on_click((_e, cx) => { if (!busy) act(cx); }).child(label);
-    let buttons = h_flex().gap(6).justify_end().child(choice("ask-cancel", "Cancel", false, cx => { this.closeAsk(); cx.notify(); }));
+    let buttons = h_flex().flex_wrap().gap(6).justify_end().child(choice("ask-cancel", "Cancel", false, cx => { this.closeAsk(); cx.notify(); }));
     if (ask.kind === "upload") buttons = buttons
       .child(choice("ask-folder", "Folder…", false, cx => this.pick("folder", ask.folder, cx)))
       .child(choice("ask-files", "Files…", true, cx => this.pick("files", ask.folder, cx)));
     else if (ask.kind === "replace") buttons = buttons.child(choice("ask-replace", "Replace", true, cx => { this.closeAsk(); this.start(ask.job, cx); }));
     else if (ask.kind === "actions") buttons = buttons
-      .when(ask.dir, el => el.child(choice("ask-mkdir", "New folder", false, cx => this.askName({ kind: "mkdir", path: ask.path, text: `New folder in ${ask.name}` }, "", cx))))
-      .child(choice("ask-rename", "Rename", false, cx => this.askName({ kind: "rename", path: ask.path, dir: ask.dir, text: `Rename ${ask.name}` }, ask.name, cx)))
-      .child(choice("ask-delete", "Delete", false, cx => this.askDelete(ask.path, ask.dir, cx)));
+      .child(choice("ask-copy-rel", "Copy relative path", false, cx => this.copyPath(this.relative(ask.path), cx)))
+      .child(choice("ask-copy-full", "Copy path", false, cx => this.copyPath(this.full(ask.path), cx)))
+      .child(choice("ask-chat", "Add to chat", true, cx => this.addToChat(ask.path, cx)))
+      .when(this.canTransfer() && !ask.tab && ask.dir, el => el.child(choice("ask-mkdir", "New folder", false, cx => this.askName({ kind: "mkdir", path: ask.path, text: `New folder in ${ask.name}` }, "", cx))))
+      .when(this.canTransfer() && !ask.tab, el => el
+        .child(choice("ask-rename", "Rename", false, cx => this.askName({ kind: "rename", path: ask.path, dir: ask.dir, text: `Rename ${ask.name}` }, ask.name, cx)))
+        .child(choice("ask-delete", "Delete", false, cx => this.askDelete(ask.path, ask.dir, cx))));
     else if (ask.kind === "unsaved") buttons = buttons
       .child(choice("ask-discard", "Discard", false, cx => { store().drafts.delete(draftKey(ask.tab.on, this.full(ask.tab.path))); this.closeAsk(); this.dropTab(ask.tab, cx); cx.notify(); }))
       .child(choice("ask-save-leave", "Save", true, cx => this.save(cx, { tab: ask.tab, then: cx => { this.dropTab(ask.tab, cx); cx.notify(); } })));
