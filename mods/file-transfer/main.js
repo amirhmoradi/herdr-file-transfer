@@ -168,6 +168,8 @@ function location() {
 const key = () => JSON.stringify(location());
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const PER_FOLDER = 500, TOTAL = 5000;
+// Open files at most; past it the oldest without unsaved edits closes.
+const MAX_TABS = 20;
 
 async function directory(path, on) {
   const windowsDirectory = async () => {
@@ -196,7 +198,7 @@ async function directory(path, on) {
 
 export default class FileTransfer extends View {
   init(_props, cx) {
-    this.saved = new Map();
+    this.saved = new Map(); this.tabs = []; this.tab = null;
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.ask = null; this.input = null; this.hover = null; this.width = 368;
     this.refresh(cx);
@@ -419,14 +421,14 @@ export default class FileTransfer extends View {
     const visiting = next !== this.context?.key;
     if (visiting) {
       if (this.context) {
-        this.saved.set(this.context.key, { folders: this.folders, file: this.file, fileOn: this.fileOn });
+        this.saved.set(this.context.key, { folders: this.folders, ...this.stashTabs() });
         this.context.watch?.pending?.cancel();
       }
       const saved = this.saved.get(next);
       this.context = { key: next, cwd, on, dirtyAt: 0 }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
-      this.pending = new Set(); this.marks = {}; this.show(null); this.error = null; this.limited = false;
+      this.pending = new Set(); this.marks = {}; this.tabs = saved?.tabs ?? []; this.tab = null; this.error = null; this.limited = false;
       this.loading = false; this.closeAsk();
-      if (saved?.file) this.show(saved.file, cx, { on: saved.fileOn });
+      if (saved?.active && this.tabs.includes(saved.active)) this.activate(saved.active, cx);
       // A Ctrl-click also moves the focus: the file it asked for wins over what was saved.
       if (this.linked && Date.now() < this.linked.until) this.applyLink(cx);
     }
@@ -617,55 +619,148 @@ export default class FileTransfer extends View {
       this.folders.delete(folder); this.entries.delete(folder);
       if (to !== null) this.folders.add(to + folder.slice(from.length));
     }
-    if (this.file && under(this.file)) this.show(null);
+    // Open tabs follow: a renamed file keeps its tab (and draft), a deleted one loses it.
+    for (const tab of [...this.tabs]) if (!isAbs(tab.path) && tab.on === this.on && under(tab.path)) {
+      const drafts = store().drafts, old = draftKey(tab.on, this.full(tab.path)), draft = drafts.get(old);
+      drafts.delete(old);
+      if (to === null) this.dropTab(tab);
+      else {
+        tab.path = to + tab.path.slice(from.length);
+        if (draft) drafts.set(draftKey(tab.on, this.full(tab.path)), draft);
+      }
+    }
   }
 
-  // path: of the tree, or absolute for a file outside it (then `on` is its machine).
+  // ---- open files: tabs ---------------------------------------------------
+
+  // The shown tab's file: a path of the tree, or absolute for a file outside it.
+  get file() { return this.tab?.path ?? null; }
+  get fileOn() { return this.tab ? this.tab.on : this.on; }
+  get code() { return this.tab?.code ?? null; }
+  get original() { return this.tab?.original ?? null; }
+  get readonly() { return this.tab?.readonly ?? null; }
+  get saving() { return Boolean(this.tab?.saving); }
+  get fileError() { return this.tab?.error ?? null; }
+
+  // Opens a file in a tab and shows it (path null: back to the tree, tabs stay
+  // open). A single click opens a preview tab, which the next one replaces;
+  // `pin` (a double click) or an edit keeps it.
+  show(path, cx, { on = this.on, line, pin = false } = {}) {
+    if (!path) { this.tab = null; return; }
+    let tab = this.tabs.find(x => x.path === path && x.on === (on ?? null));
+    if (!tab) {
+      tab = { path, on: on ?? null, preview: !pin, code: null, original: null, readonly: null, saving: false, error: null, loading: false };
+      const preview = pin ? -1 : this.tabs.findIndex(x => x.preview && !this.dirty(x));
+      if (preview >= 0) { this.release(this.tabs[preview]); this.tabs.splice(preview, 1, tab); }
+      else this.tabs.splice(this.tab ? this.tabs.indexOf(this.tab) + 1 : this.tabs.length, 0, tab);
+      // Too many: the oldest tab without unsaved edits goes.
+      if (this.tabs.length > MAX_TABS) { const old = this.tabs.find(x => x !== tab && !this.dirty(x)); if (old) this.dropTab(old); }
+    } else if (pin) tab.preview = false;
+    this.activate(tab, cx, { line });
+  }
+
+  activate(tab, cx, { line } = {}) {
+    this.tab = tab;
+    if (!cx) return;
+    if (!tab.code) { if (!tab.loading) this.load(tab, cx, line); return; }
+    if (line >= 1) this.selectLine(tab, line);
+    else if (!this.dirty(tab)) this.recheck(tab, cx);
+    if (this.find) { if (tab.readonly) this.find.replace = false; this.search(null); }
+  }
+
   // A text file opens in an editor; edits are kept as a draft until saved or discarded.
-  show(path, cx, { on = this.on, line } = {}) {
-    this.code?.release(); this.code = null; this.file = path; this.fileOn = on; this.fileError = null;
-    this.original = null; this.readonly = null; this.saving = false;
-    if (!path || !cx) return;
-    const context = this.context, target = this.full(path), id = draftKey(on, target);
+  load(tab, cx, line) {
+    const target = this.full(tab.path), id = draftKey(tab.on, target);
+    tab.loading = true; tab.error = null;
     cx.spawn(async cx => {
       try {
         const draft = store().drafts.get(id);
-        const disk = draft ? draft.original : await readTextFile(target, { on });
-        if (this.file !== path || !this.current(context)) return;
-        if (disk === null) { this.fileError = "This file is no longer available"; return; }
-        if (disk.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
+        const disk = draft ? draft.original : await readTextFile(target, { on: tab.on });
+        if (!this.tabs.includes(tab) || tab.code) return;
+        if (disk === null) { tab.error = "This file is no longer available"; return; }
+        if (disk.includes("\0")) { tab.error = "Binary file · no text preview"; return; }
         // Saving these would damage them, so they are only shown.
-        this.readonly = disk.length > 400000 ? "Read-only · too large to edit here"
+        tab.readonly = disk.length > 400000 ? "Read-only · too large to edit here"
           : disk.includes("�") ? "Read-only · not valid UTF-8" : null;
-        const text = draft?.text ?? disk, t = theme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
-        this.original = disk;
-        this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: Boolean(this.readonly), ...indentOf(text),
+        const text = draft?.text ?? disk, t = theme(), ext = tab.path.includes(".") ? tab.path.split(".").pop() : "txt";
+        tab.original = disk;
+        tab.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: Boolean(tab.readonly), ...indentOf(text),
           value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
-        this.code.on("change", (_e, cx) => { if (this.file === path) this.edited(id, cx); });
-        if (line >= 1 && text) {
-          // Select the line a terminal link named (path:line), which also brings it into view.
-          const lines = text.split("\n"), at = Math.min(line, lines.length) - 1;
-          const start = lines.slice(0, at).reduce((n, l) => n + l.length + 1, 0);
-          this.code.set_selected_range({ start, end: start + lines[at].length });
-        }
-        if (this.find) { if (this.readonly) this.find.replace = false; this.search(null); }
-      } catch { if (this.file === path && this.current(context)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
-      finally { cx.notify(); }
+        tab.code.on("change", (_e, cx) => this.edited(tab, cx));
+        if (line >= 1) this.selectLine(tab, line);
+        if (this.find && this.tab === tab) { if (tab.readonly) this.find.replace = false; this.search(null); }
+      } catch { if (this.tabs.includes(tab)) tab.error = "Cannot preview this file (binary, too large, or unreadable)"; }
+      finally { tab.loading = false; cx.notify(); }
     });
   }
 
-  // The editor's text as it would be saved. Line endings stay as the file had them.
-  text() {
-    const value = this.code.value();
-    return /\r\n/.test(this.original) && !value.includes("\r") ? value.replace(/\n/g, "\r\n") : value;
+  // Select the line a terminal link named (path:line), which also brings it into view.
+  selectLine(tab, line) {
+    const lines = tab.code.value().split("\n"), at = Math.min(line, lines.length) - 1;
+    const start = lines.slice(0, at).reduce((n, l) => n + l.length + 1, 0);
+    tab.code.set_selected_range({ start, end: start + lines[at].length });
   }
 
-  edited(id, cx) {
-    const drafts = store().drafts, text = this.text();
-    if (text === this.original) drafts.delete(id);
-    else drafts.set(id, { text, original: this.original });
-    if (this.find) this.search(null);
+  // A tab shown again without edits picks up what changed on disk meanwhile.
+  recheck(tab, cx) {
+    if (tab.readonly || tab.checking) return;
+    tab.checking = true;
+    cx.spawn(async cx => {
+      try {
+        const disk = await readTextFile(this.full(tab.path), { on: tab.on });
+        if (typeof disk !== "string" || disk === tab.original || !tab.code || this.dirty(tab) || disk.includes("\0") || disk.length > 400000) return;
+        const at = tab.code.selected_range().start;
+        tab.original = disk;
+        tab.code.set_value(disk);
+        tab.code.set_selected_range({ start: Math.min(at, disk.length), end: Math.min(at, disk.length) });
+        if (this.find && this.tab === tab) this.search(null);
+      } catch {} finally { tab.checking = false; cx.notify(); }
+    });
+  }
+
+  release(tab) { tab.code?.release(); tab.code = null; }
+
+  // Removes a tab; if it was shown, its neighbour (or the tree) is shown instead.
+  dropTab(tab, cx) {
+    const at = this.tabs.indexOf(tab);
+    if (at < 0) return;
+    this.release(tab);
+    this.tabs.splice(at, 1);
+    if (this.tab === tab) {
+      const next = this.tabs[at] ?? this.tabs[at - 1] ?? null;
+      if (next) this.activate(next, cx); else this.tab = null;
+    }
+  }
+
+  // ✕ on a tab; with unsaved edits, asks first.
+  closeTab(tab, cx) {
+    if (this.dirty(tab)) {
+      this.closeAsk();
+      if (this.tab !== tab) this.activate(tab, cx);
+      this.ask = { kind: "unsaved", tab, text: `Save your changes to "${base(tab.path)}"?` };
+    } else this.dropTab(tab, cx);
+    cx.notify();
+  }
+
+  // Leaving a folder: its tabs are kept for coming back, without their editors (drafts keep the edits).
+  stashTabs() {
+    for (const tab of this.tabs) { this.release(tab); tab.loading = false; tab.saving = false; }
+    return { tabs: this.tabs, active: this.tab };
+  }
+
+  // The editor's text as it would be saved. Line endings stay as the file had them.
+  text(tab = this.tab) {
+    const value = tab.code.value();
+    return /\r\n/.test(tab.original) && !value.includes("\r") ? value.replace(/\n/g, "\r\n") : value;
+  }
+
+  edited(tab, cx) {
+    if (!tab.code || tab.original === null) return;
+    const drafts = store().drafts, id = draftKey(tab.on, this.full(tab.path)), text = this.text(tab);
+    if (text === tab.original) drafts.delete(id);
+    else { drafts.set(id, { text, original: tab.original }); tab.preview = false; }
+    if (this.find && this.tab === tab) this.search(null);
     cx.notify();
   }
 
@@ -749,7 +844,7 @@ export default class FileTransfer extends View {
       text = expand(m, text);
     }
     this.code.replace(text);
-    this.edited(draftKey(this.fileOn, this.full(this.file)), cx);
+    this.edited(this.tab, cx);
     f.origin = r.start + text.length;
     this.search(cx, { reveal: true });
   }
@@ -771,7 +866,7 @@ export default class FileTransfer extends View {
     this.code.set_selected_range({ start: 0, end: before.length });
     this.code.replace(after);
     this.code.set_selected_range({ start: 0, end: 0 });
-    this.edited(draftKey(this.fileOn, this.full(this.file)), cx);
+    this.edited(this.tab, cx);
     this.search(null);
     f.note = `Replaced ${count}`;
     cx.notify();
@@ -821,49 +916,79 @@ export default class FileTransfer extends View {
         .child(text("find-all", "All", false, cx => this.replaceAll(cx)))));
   }
 
-  dirty() { return Boolean(this.file && this.original !== null && store().drafts.has(draftKey(this.fileOn, this.full(this.file)))); }
+  dirty(tab = this.tab) { return Boolean(tab && tab.original !== null && store().drafts.has(draftKey(tab.on, this.full(tab.path)))); }
 
-  save(cx, { force = false, then } = {}) {
-    if (!this.code || this.readonly || this.saving || !this.dirty()) { if (!this.dirty()) then?.(cx); return; }
-    const path = this.file, on = this.fileOn, target = this.full(path), id = draftKey(on, target);
-    const text = this.text(), context = this.context;
-    this.saving = true;
+  save(cx, { tab = this.tab, force = false, then } = {}) {
+    if (!tab?.code || tab.readonly || tab.saving || !this.dirty(tab)) { if (tab && !this.dirty(tab)) then?.(cx); return; }
+    const path = tab.path, on = tab.on, target = this.full(path), id = draftKey(on, target);
+    const text = this.text(tab), context = this.context;
+    tab.saving = true;
     if (this.ask?.kind === "stale" || this.ask?.kind === "unsaved") this.closeAsk();
     cx.spawn(async cx => {
       try {
         // Overwrite: compare against what is there now, so only this one save ignores the change.
-        const expected = force ? await readTextFile(target, { on }) : this.original;
+        const expected = force ? await readTextFile(target, { on }) : tab.original;
         await writeText(target, text, expected, on);
         const drafts = store().drafts;
         if (drafts.get(id)?.text === text) drafts.delete(id);
         else if (drafts.has(id)) drafts.get(id).original = text;
-        if (this.file === path) this.original = text;
+        tab.original = text;
         if (this.context === context) { context.catchUp = true; this.refresh(cx); }
         then?.(cx);
       } catch (e) {
         const message = String(e?.message ?? e).slice(0, 300);
-        if (this.file !== path) notify({ title: `Cannot save ${base(path)}`, body: message, level: "error" });
+        if (this.tab !== tab) notify({ title: `Cannot save ${base(path)}`, body: message, level: "error" });
         else if (message.includes(STALE)) this.ask = { kind: "stale", text: `"${base(path)}" ${STALE} since you opened it. Keep your version or the one on disk?` };
         else this.ask = { kind: "save-error", text: `Cannot save "${base(path)}"`, error: message };
-      } finally { if (this.file === path) this.saving = false; cx.notify(); }
+      } finally { tab.saving = false; cx.notify(); }
     });
     cx.notify();
   }
 
   // Drops the edits and shows the file as it is on disk.
   revert(cx) {
-    if (!this.file) return;
-    store().drafts.delete(draftKey(this.fileOn, this.full(this.file)));
+    const tab = this.tab;
+    if (!tab) return;
+    store().drafts.delete(draftKey(tab.on, this.full(tab.path)));
     this.closeAsk();
-    this.show(this.file, cx, { on: this.fileOn });
+    this.release(tab);
+    this.load(tab, cx);
     cx.notify();
   }
 
-  // Back to the tree; with unsaved edits, asks first.
+  // Back to the tree; the tabs stay open.
   back(cx) {
-    if (this.dirty()) { this.closeAsk(); this.ask = { kind: "unsaved", text: `Save your changes to "${base(this.file)}"?` }; }
-    else { this.closeAsk(); this.show(null); }
+    this.closeAsk();
+    this.show(null);
     cx.notify();
+  }
+
+  tabBar(t) {
+    // Two open files with the same name also show their folder.
+    const names = this.tabs.map(tab => base(tab.path));
+    return h_flex().id("tabs").h(32).flex_none().px(4).gap(2).items_end().overflow_x_scroll().border_b(1).border_color(t.border).bg(t.surface)
+      .children(this.tabs.map((tab, i) => {
+        const shown = tab === this.tab, dirty = this.dirty(tab), hovered = this.hoverTab === tab;
+        const parts = tab.path.split(/[\\/]/), name = names[i];
+        const label = names.filter(n => n === name).length > 1 ? `${name} · ${parts.length > 1 ? parts.at(-2) : base(this.root ?? "") || "/"}` : name;
+        const id = `tab-${i}-${tab.on ?? ""}-${tab.path}`;
+        return h_flex().id(id).h(28).flex_none().max_w(200).pl(10).pr(4).gap(4).items_center().rounded_t(6).cursor_pointer().text_size(12)
+          .bg(shown ? t.background : t.surface).text_color(shown ? t.foreground : t.muted)
+          .when(shown, el => el.border_1().border_b(0).border_color(t.border))
+          .hover(s => s.text_color(t.foreground))
+          .tooltip(`${this.full(tab.path)}${tab.preview ? " · preview: edit or double-click to keep it open" : ""}`)
+          .on_click((e, cx) => { if (e.click_count >= 2) tab.preview = false; this.closeAsk(); this.activate(tab, cx); cx.notify(); })
+          .on_mouse_down("middle", (_e, cx) => { cx.stop_propagation(); this.closeTab(tab, cx); })
+          .on_hover((over, cx) => { if (over) this.hoverTab = tab; else if (this.hoverTab === tab) this.hoverTab = null; cx.notify(); })
+          .child(div().min_w(0).truncate().when(tab.preview, el => el.italic()).child(label))
+          // ● for unsaved edits, ✕ under the pointer, as in VS Code.
+          .child(dirty && !hovered
+            ? h_flex().size(18).flex_none().items_center().justify_center().text_size(10).text_color(t.accent).child("●")
+            : h_flex().id(`${id}-x`).size(18).flex_none().items_center().justify_center().rounded(4).hover(s => s.bg(t.raised))
+              .opacity(shown || hovered ? 1 : 0).tooltip(dirty ? "Close (unsaved changes)" : "Close")
+              .on_click((_e, cx) => { cx.stop_propagation(); this.closeTab(tab, cx); })
+              .child(svg(icon("close")).size(11).text_color(t.muted)));
+      }));
   }
 
   rows(prefix, depth, out, t) {
@@ -873,7 +998,7 @@ export default class FileTransfer extends View {
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[`${this.root}/${path}`];
       const hovered = this.hover === path && this.canTransfer();
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(hovered ? 4 : 8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
-        .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
+        .on_click((e, cx) => entry.dir ? this.toggle(path, cx) : (this.show(path, cx, { pin: e.click_count >= 2 }), cx.notify()))
         .on_hover((over, cx) => { if (over) this.hover = path; else if (this.hover === path) this.hover = null; cx.notify(); })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.askActions(path, entry.dir, cx); })
         // Dropped on a folder: into it. Dropped on a file: beside it.
@@ -923,8 +1048,8 @@ export default class FileTransfer extends View {
       .child(choice("ask-rename", "Rename", false, cx => this.askName({ kind: "rename", path: ask.path, dir: ask.dir, text: `Rename ${ask.name}` }, ask.name, cx)))
       .child(choice("ask-delete", "Delete", false, cx => this.askDelete(ask.path, ask.dir, cx)));
     else if (ask.kind === "unsaved") buttons = buttons
-      .child(choice("ask-discard", "Discard", false, cx => { store().drafts.delete(draftKey(this.fileOn, this.full(this.file))); this.closeAsk(); this.show(null); cx.notify(); }))
-      .child(choice("ask-save-leave", "Save", true, cx => this.save(cx, { then: cx => { this.closeAsk(); this.show(null); cx.notify(); } })));
+      .child(choice("ask-discard", "Discard", false, cx => { store().drafts.delete(draftKey(ask.tab.on, this.full(ask.tab.path))); this.closeAsk(); this.dropTab(ask.tab, cx); cx.notify(); }))
+      .child(choice("ask-save-leave", "Save", true, cx => this.save(cx, { tab: ask.tab, then: cx => { this.dropTab(ask.tab, cx); cx.notify(); } })));
     else if (ask.kind === "stale") buttons = buttons
       .child(choice("ask-reload", "Use the disk's", false, cx => this.revert(cx)))
       .child(choice("ask-overwrite", "Keep mine", true, cx => this.save(cx, { force: true })));
@@ -1003,6 +1128,7 @@ export default class FileTransfer extends View {
             .child(this.button("head-mkdir", "folder-plus", "New folder", t, cx => this.askName({ kind: "mkdir", path: "", text: `New folder in ${base(this.root) || "/"}` }, "", cx)))
             .child(this.button("head-up", "upload", "Upload into this folder", t, cx => this.askUpload("", cx))))
           .child(this.button("head-down", "download", this.file ? `Download ${base(this.file)}` : "Download this folder", t, cx => this.download(this.file ?? "", cx))))))
+      .when(this.tabs.length > 0, el => el.child(this.tabBar(t)))
       .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
         // Dropped beside the rows: into the folder shown. A row's own drop comes first.
         .on_drop((e, cx) => { if (Date.now() - (this.dropped ?? 0) > 200) this.upload(e.paths, "", cx); })
