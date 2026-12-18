@@ -1,106 +1,68 @@
-// File Transfer: Herdr's Files panel (a lazy file browser for the focused pane's
-// folder, with bounded previews) plus upload and download, new folder, rename,
-// delete, and editing text files in place. Files move between this computer and the folder's
-// machine through transfer.sh, which sits next to this file: rsync over ssh,
-// tar over ssh, or herdr-core itself. link.js sends Ctrl-clicked terminal
-// paths here to be previewed.
+// File Transfer: Herdr's Files panel with an editor inside it, and uploads and downloads.
 //
-// Derived from the `files` mod shipped with Herdr. Apache-2.0.
-import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, Input, InputState } from "gpui-base";
-import { spaces, panes, focused, agents, run, exec, hc, readTextFile, writeTextFile, watchFolder, theme, settings, window, home, appHome, pickFiles, pickFolder, notify, props, shared } from "herdr";
+// The tree is a lazy file browser for the focused pane's folder, here or on another machine.
+// Each entry has its file type's icon; what its repository ignores is faded, and a folder with
+// changes inside has a dot. Right-click an entry (menu.js) to add it to the agent's chat, upload
+// into it, download it, open it in an app, rename it, duplicate it, delete it or make a new file
+// or folder by it. Right-click the header or the room under the list for the folder shown.
+// Drag an entry onto a folder to move it, or onto a terminal to paste its path there.
+// Cmd-click (Ctrl-click off macOS) and Shift-click select several rows (selection.js), and so do
+// Shift+↑/↓: a drag, the menu and the delete key then take all of them. Files dropped from the
+// desktop are uploaded into the folder they land on.
+//
+// A click on a file opens it in the editor (editor.js), which takes the tree's place in the
+// panel: tabs, unsaved drafts kept across restarts, find and replace, Markdown tools, previews of
+// Markdown, images, PDF, Office files, CSV, SVG and HTML, and two sides. The header's arrow goes
+// back to the tree, and the open files stay open.
+//
+// Files move between this computer and the folder's machine through transfer.sh, which sits next
+// to this file: rsync over ssh, tar over ssh, or herdr-core itself. link.js sends Ctrl-clicked
+// terminal paths here to be opened.
+//
+// The key commands (keys.js, which binds their default keys) go to the tree or the editor,
+// whichever is shown: file-transfer.undo takes back the last move, rename or Trash;
+// copy-path, copy-relative-path and delete act on the selected rows; the rest are the editor's.
+//
+// Derived from the `files` mod shipped with Herdr, and the `file-explorer` and `file-editor`
+// mods of Herdr Power Tools. Apache-2.0: see NOTICE.
+import { View, div, svg, image } from "gpui-kit";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import { spaces, panes, focused, agents, run, exec, hc, watchFolder, theme, settings, window, home, appHome, pickFiles, pickFolder, notify, props, shared, checking, nextCommand, openOverlay } from "herdr";
+import Menu, { any } from "./menu.js";
+import Naming from "./naming.js";
+import Confirm, { askToDelete } from "./confirm.js";
+import { toggle, range, ordered, prune, outermost, landing, plan, steps, undoOf, names } from "./selection.js";
+import { fileIcon, folderIcon } from "./icons.js";
+import * as ops from "./ops.js";
+import * as keys from "./keys.js";
+import { formatShortcut } from "./shortcut.js";
+import { sh } from "./sh.js";
+import { FileEditor, TabMenu } from "./editor.js";
 
-// The folder this mod is installed as: mods/<MOD>/. Change it if you rename the folder.
-const MOD = "file-transfer";
+// The folder this mod is installed as: mods/<MOD>/. Change it in keys.js if you rename the folder.
+const MOD = keys.MOD;
 const script = () => `${appHome()}/mods/${MOD}/transfer.sh`;
 const icon = name => `mods/${MOD}/${name}.svg`;
-// Transfers and unsaved edits outlive a reload of this file and are shared by every copy of the mod.
-const store = () => {
-  const s = globalThis[Symbol.for("herdr-file-transfer.v1")] ??= { jobs: [], methods: new Map(), seq: 0 };
-  s.drafts ??= new Map();
-  return s;
-};
-// Unsaved edits: JSON [machine, absolute path] -> { text, original }.
-const draftKey = (on, path) => JSON.stringify([on ?? null, path]);
+// Transfers outlive a reload of this file and are shared by every copy of the mod.
+const store = () => globalThis[Symbol.for("herdr-file-transfer.v1")] ??= { jobs: [], methods: new Map(), seq: 0 };
 const base = path => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
 // How many transfers the panel lists at once.
 const SHOWN = 4;
 // How long a finished transfer stays listed, in ms.
 const LINGER = 8000;
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-// Each runs as `sh -c <script> <label> <path> [<new path>]`, here or on a machine.
-const TAKEN = 'if [ -e "$N" ] || [ -L "$N" ]; then echo "That name is already taken" >&2; exit 1; fi; ';
-const MKDIR = `N=$1; ${TAKEN}mkdir -- "$1"`;
-const RENAME = `N=$2; ${TAKEN}mv -- "$1" "$2"`;
-const DELETE = 'rm -rf -- "$1"';
 // The shared value link.js writes when a path is Ctrl-clicked in a terminal.
 const OPEN = "file-transfer.open";
-const isAbs = path => /^(\/|[A-Za-z]:[\\/])/.test(path);
 const EXISTS = 'd=$1; shift; for n; do if [ -e "$d/$n" ] || [ -L "$d/$n" ]; then printf "%s\\n" "$n"; fi; done';
-
-// Saving on a machine: exec has no stdin, so the text goes as arguments, in
-// pieces well under Linux's 128 KiB limit on one argument, into a temporary
-// file that is then copied over the target. Copying (not moving) keeps the
-// file's owner, mode and links.
-const SAVE_TMP = 'mktemp "${TMPDIR:-/tmp}/herdr-file-transfer-save.XXXXXX"';
-const SAVE_APPEND = 'printf "%s" "$2" >>"$1"';
-const SAVE_COPY = 'cat -- "$1" >"$2"; rc=$?; rm -f -- "$1"; exit $rc';
-const SAVE_DROP = 'rm -f -- "$1"';
-const PIECE = 32768; // UTF-16 units: at most 96 KiB of UTF-8.
-const STALE = "changed on disk";
-
-// Writes text to a file whose content was `expected` when it was opened.
-// Rejects with an error whose message includes STALE if it changed since.
-async function writeText(path, text, expected, on) {
-  if (!on) {
-    try { await writeTextFile(path, text, expected); }
-    catch (e) {
-      if ((await readTextFile(path).catch(() => expected)) !== expected) throw new Error(`The file ${STALE} since it was opened`);
-      throw e;
-    }
-    return;
-  }
-  if ((await readTextFile(path, { on })) !== expected) throw new Error(`The file ${STALE} since it was opened`);
-  const run = async (script, args) => {
-    const r = await exec("sh", ["-c", script, "file-transfer", ...args], { on, timeout: 120000 });
-    if (r.code !== 0) throw new Error(r.stderr.trim() || `Cannot save (exit code ${r.code})`);
-    return r.stdout.trim();
-  };
-  const tmp = await run(SAVE_TMP, []);
-  if (!tmp.includes("herdr-file-transfer-save.")) throw new Error(`Unexpected answer from the machine: ${tmp}`);
-  try {
-    for (let at = 0; at < text.length;) {
-      let end = Math.min(text.length, at + PIECE);
-      // Never split a surrogate pair between two pieces.
-      if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
-      await run(SAVE_APPEND, [tmp, text.slice(at, end)]);
-      at = end;
-    }
-  } catch (e) { exec("sh", ["-c", SAVE_DROP, "file-transfer", tmp], { on }).catch(() => {}); throw e; }
-  await run(SAVE_COPY, [tmp, path]);
-  if ((await readTextFile(path, { on })) !== text) throw new Error("The saved file does not match: save again");
-}
-
-// Spaces per indent and tabs, as the file already does it.
-function indentOf(text) {
-  const lines = text.split("\n", 2000);
-  if (lines.filter(l => l.startsWith("\t")).length > lines.filter(l => /^ {2}/.test(l)).length) return { tab_size: 4, hard_tabs: true };
-  const widths = lines.map(l => /^( +)\S/.exec(l)?.[1].length).filter(Boolean);
-  return { tab_size: widths.length && widths.every(w => w % 4 === 0) ? 4 : 2, hard_tabs: false };
-}
-
-// Find: the most matches counted, and the search as a RegExp (null for no query).
-const MAX_MATCHES = 10000;
-function pattern(find, flags = "g") {
-  const query = find.query.value();
-  if (!query) return null;
-  let source = find.regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  if (find.word) source = `\\b(?:${source})\\b`;
-  return new RegExp(source, `${flags}m${find.case ? "" : "i"}`);
-}
-// A regular expression's replacement: $&, $1, $<name>, $$, and \n, \t, \\.
-const expand = (m, repl) => repl.replace(/\$(\$|&|\d{1,2}|<([^>]*)>)|\\([nt\\])/g, (s, k, name, esc) =>
-  esc ? { n: "\n", t: "\t", "\\": "\\" }[esc] : k === "$" ? "$" : k === "&" ? m[0] : name !== undefined ? m.groups?.[name] ?? "" : m[Number(k)] ?? s);
+const CLEAR = "#00000000";
+// How far the pointer goes from where it was pressed before the press is a drag, in window
+// pixels: where Herdr's own drag begins too.
+const DRAG_FROM = 2;
+// The header's height with its border: under it, the pointer is over the list.
+const HEAD = 43;
+// How long the last change can be taken back.
+const UNDO_FOR = 5 * 60000;
+const NONE = new Set();
 
 // The names already taken in a folder, here (on: null) or on a machine.
 async function existing(dir, names, on) {
@@ -109,8 +71,129 @@ async function existing(dir, names, on) {
   return r.stdout.split("\n").filter(Boolean);
 }
 
-// The panels share data in one VM, but their host tasks belong to separate copies.
-const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
+// What a folder shows for the changes inside it: the one kind they all are, a conflict if there
+// is one, else "M".
+const mix = (a, b) => (!a || a === b ? b : a === "U" || b === "U" ? "U" : "M");
+const markColor = (t, mark) => (mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked);
+
+// What went wrong, as a toast's title.
+function failed(r) {
+  if (r.op === "clip") return "Couldn't copy it to the clipboard";
+  if (r.op === "trash") return `Couldn't move it to the ${ops.trashName()}`;
+  if (r.op === "copy") return "Couldn't duplicate it";
+  if (r.op === "make") return `Couldn't create the ${r.dir ? "folder" : "file"}`;
+  if (r.op === "restore") return "Couldn't put it back";
+  if (r.op === "delete") return r.paths?.length > 1 ? "Couldn't delete them" : "Couldn't delete it";
+  const what = ops.parent(r.from) === ops.parent(r.to) ? "rename" : "move";
+  return r.undo ? `Couldn't undo the ${what}` : `Couldn't ${what} it`;
+}
+
+// The same for `k` of the `n` items of a batch (selection.js `steps()`), `r` one of those missed.
+function failedMany(r, k, n) {
+  const of = `${k} of ${n} items`;
+  if (r.op === "trash") return `Couldn't move ${of} to the ${ops.trashName()}`;
+  if (r.op === "restore") return `Couldn't put ${of} back`;
+  return r.undo ? `Couldn't move ${of} back` : `Couldn't move ${of}`;
+}
+
+// The secondary modifier of a click: Cmd on macOS, Ctrl elsewhere (as GPUI's `secondary`).
+const secondary = (m) => Boolean(window()?.platform === "macos" ? m?.platform : m?.control);
+
+// The request that takes `r` back, once it has been done (`done`: what ops.perform said), or null.
+function reverse(r, done) {
+  if (r.undo) return null;
+  if (r.op === "move") return { op: "move", root: r.root, on: r.on, from: r.to, to: r.from, undo: true };
+  if (r.op === "trash" && done.trashed) return { op: "restore", root: r.root, on: r.on, trashed: done.trashed, to: r.from, undo: true };
+  return null;
+}
+
+// The key of the undo command, as Herdr's own labels write it: said after a drop.
+function undoKey() {
+  const k = keys.keyOf("undo");
+  return k ? formatShortcut(k, window()?.platform === "macos") : null;
+}
+
+// A mod pane (this one opened as a pane) is in no folder: while one has the focus, the panel goes
+// on showing the folder of the terminal that had it before, in that tab. With nothing held (a
+// reload of the mod empties `held`) it is the tab's first terminal's, else the space's first
+// terminal's. The space's `folder` is the last resort: it is where the space was made.
+const held = new Map();
+function terminalFolder(space, tab) {
+  const all = panes().filter(p => p.terminal && p.cwd), tabs = new Set((space?.tabs ?? []).map(t => t.id));
+  return (all.find(p => p.tab === tab) ?? all.find(p => tabs.has(p.tab)))?.cwd ?? null;
+}
+function location() {
+  const space = spaces().find(s => s.active), f = focused();
+  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
+  if (pane?.mod && held.has(pane.tab)) return held.get(pane.tab);
+  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
+  const at = { cwd: pane?.cwd || f?.cwd || terminalFolder(space, pane?.tab ?? f?.tab) || space?.folder, on, space: space?.id };
+  if (pane && !pane.mod) held.set(pane.tab, at);
+  return at;
+}
+const key = () => JSON.stringify(location());
+const PER_FOLDER = 500, TOTAL = 5000;
+
+async function directory(path, on) {
+  const windowsDirectory = async () => {
+    // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
+    // Links keep directory attributes even when dangling; check their target.
+    // Other reparse points (OneDrive's folders) have no LinkType and are folders.
+    // PowerShell reads curly single quotes as quotes too, so they're doubled like '.
+    const script = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+      & { param($p)
+        @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object {
+          $dir = $_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))
+          @{ name=$_.Name; dir=$dir; gitMarker=($dir -and (Test-Path -LiteralPath (Join-Path $_.FullName '.git'))) }
+        }) | ConvertTo-Json -Compress
+      } '${path.replace(/['‘’‚‛]/g, "$&$&")}'`;
+    const r = await exec("powershell", ["-NoProfile", "-Command", script], { on });
+    if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
+    const result = JSON.parse(r.stdout || "[]");
+    return Array.isArray(result) ? result : [result];
+  };
+  if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsDirectory();
+  const script = `n=0
+    for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+      [ -e "$p" ] || [ -L "$p" ] || continue
+      name=\${p##*/}
+      [ "$name" = .git ] && continue
+      kind=f
+      if [ -d "$p" ]; then
+        kind=d
+        if [ -d "$p/.git" ] || [ -f "$p/.git" ]; then kind=g; fi
+      fi
+      printf "%s\\0%s\\0" "$kind" "$name"
+      n=$((n+1)); [ "$n" -gt 500 ] && break
+    done
+    test -d "$1"`;
+  let r;
+  try { r = await sh(["-c", script, "files", path], { on }); }
+  catch (e) {
+    if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectory();
+    throw e;
+  }
+  if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
+  const fields = r.stdout.split("\0"), out = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) out.push({ name: fields[i + 1], dir: fields[i] !== "f", gitMarker: fields[i] === "g" });
+  return out;
+}
+
+async function gitRoot(cwd, on, atRoot = false) {
+  const args = ["rev-parse", "--show-toplevel"];
+  if (atRoot) args.push("--show-prefix");
+  const r = await exec("git", args, { cwd, on }).catch(() => null);
+  if (r?.code !== 0) return null;
+  // Check for an empty prefix: a directory with a stray .git can resolve to its parent repo.
+  const end = atRoot ? /\r?\n\r?\n$/ : /\r?\n$/;
+  return end.test(r.stdout) ? r.stdout.replace(end, "") : null;
+}
+
+// One git scan of a repository at a time, shared by every copy of this panel. A scan that took
+// long is reused for longer: a folder watch waits until `watchAt`, a poll until `pollAt`. While
+// the window isn't active none starts, unless `allowInactive`. It lists what git ignores too
+// (`--ignored=matching`), which Herdr's own scan (`herdr.repoStatus.v2`) doesn't.
+const scans = globalThis[Symbol.for("file-transfer.repoStatus.v1")] ??= new Map();
 
 async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
   const repo = JSON.stringify([on, root]), now = Date.now();
@@ -130,7 +213,9 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
         if (!allowInactive && window()?.active === false) return;
         next.started = Date.now();
         try {
-          next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd: root, on });
+          // Writes nothing under .git (index lock, fsmonitor cookie): the folder watch would see it.
+          // An ignored folder is listed alone ("!! node_modules/"), not file by file.
+          next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignored=matching"], { cwd: root, on });
         } catch (error) {
           next.error = error;
         } finally {
@@ -153,82 +238,192 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
   return null;
 }
 
-// A mod pane (this one opened as a pane or tab) has no folder of its own:
-// keep showing the folder of the terminal that was focused before it.
-const lastCwd = new Map();
-function location() {
-  const space = spaces().find(s => s.active), f = focused();
-  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  let cwd = pane?.cwd || f?.cwd;
-  if (cwd && space) lastCwd.set(space.id, cwd);
-  else if (pane && pane.terminal === null && space) cwd = lastCwd.get(space.id);
-  return { cwd: cwd || space?.folder, on, space: space?.id };
-}
-const key = () => JSON.stringify(location());
-const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
-const PER_FOLDER = 500, TOTAL = 5000;
-// Open files at most; past it the oldest without unsaved edits closes.
-const MAX_TABS = 20;
-
-async function directory(path, on) {
-  const windowsDirectory = async () => {
-    // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
-    // Links keep directory attributes even when dangling; check their target.
-    // Other reparse points (OneDrive's folders) have no LinkType and are folders.
-    // PowerShell reads curly single quotes as quotes too, so they're doubled like '.
-    const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
-    if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
-    const result = JSON.parse(r.stdout || "[]");
-    return Array.isArray(result) ? result : [result];
-  };
-  if (!on && window()?.platform === "windows") return windowsDirectory();
-  const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
-  let r;
-  try { r = await exec("sh", ["-c", script, "files", path], { on }); }
-  catch (e) {
-    if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectory();
-    throw e;
+function gitMarks(status, root, checkout = root) {
+  const marks = {}, changed = {}, ignored = new Set();
+  let marked = 0, rootMark;
+  if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean)) {
+    const xy = entry.slice(0, 2), relative = entry.slice(3), path = ops.under(root, relative);
+    if (xy === "!!") { if (ignored.size < TOTAL) ignored.add(path.replace(/\/$/, "")); }
+    else if (marked++ < TOTAL) {
+      const mark = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
+      marks[path] = { mark, path: relative, group: xy[1] === " " ? "staged" : "unstaged" };
+      rootMark = mix(rootMark, mark);
+      for (let dir = ops.parent(path); dir.length > root.length; dir = ops.parent(dir)) changed[dir] = mix(changed[dir], mark);
+    }
   }
-  if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
-  const fields = r.stdout.split("\0"), out = [];
-  for (let i = 0; i + 1 < fields.length; i += 2) out.push({ name: fields[i + 1], dir: fields[i] === "d" });
-  return out;
+  return { root, checkout, marks, changed, ignored, rootMark };
 }
+
+const EMPTY_GIT = gitMarks(null);
 
 export default class FileTransfer extends View {
   init(_props, cx) {
-    this.saved = new Map(); this.tabs = []; this.tab = null;
-    this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
-    this.ask = null; this.input = null; this.hover = null; this.width = 368;
+    // Opened by itself as a popup or a dialog: the menu, the name prompt, the delete question,
+    // a tab's menu.
+    const p = props();
+    const Other = p?.menu ? Menu : p?.naming ? Naming : p?.confirm ? Confirm : p?.tabMenu ? TabMenu : null;
+    if (Other) {
+      this.other = new Other();
+      this.other.init(cx);
+      return;
+    }
+    this.handle = cx.focus_handle();
+    this.scroll = ScrollHandle.new();
+    this.tree = [];
+    this.cursor = null;
+    this.saved = new Map();
+    this.entries = new Map(); this.folders = new Set(); this.pending = new Set();
+    this.git = EMPTY_GIT;
+    this.nestedGit = new Map(); // status for expanded checkouts, by their tree path
+    this.inIgnored = false; // the folder shown is itself inside an ignored one
+    this.top = null; // the repo's top folder, null outside a repo
+    // The entry pressed: { path, name, dir, x, y } (where, in the window). Once the pointer has
+    // left that spot it is `moving`; `out`: the pointer is outside the panel now (follow()).
+    this.drag = null;
+    this.over = null; // where it would land: { dir } (a folder's path, "" for the top), null: nowhere
+    this.last = null; // the request that takes back the last move, rename or Trash, or null
+    this.lastAt = 0; // when it was done
+    this.turn = 0; // counts the changes begun, so that one ending late doesn't speak for the last
+    // The rows selected with Cmd/Ctrl-click, Shift-click or Shift+↑/↓ (paths, as `this.tree`),
+    // and where a range begins. Empty: the keyboard's row (`cursor`) is the one acted on.
+    this.selection = new Set();
+    this.anchor = null;
+    this.ask = null; // the question above the transfers: replace what is there?
+    this.width = 368;
+    // The editor, drawn in the tree's place while `editing`.
+    this.editing = false;
+    this.editor = new FileEditor();
+    this.editor.init(this, cx);
+    this.adoptDrafts(cx);
     this.refresh(cx);
+    // Background work: not in a check, which would leave the timers and the loop stranded.
+    if (checking()) return;
+    keys.bind(cx);
     cx.timer.every(500, cx => this.refreshIfDue(cx));
     cx.timer.every(1000, cx => this.poll(cx));
+    cx.spawn(async cx => {
+      for (;;) {
+        const command = await nextCommand();
+        this.command(command, cx);
+        cx.notify();
+      }
+    });
+  }
+
+  // Versions before the editor kept unsaved text in memory only (`store().drafts`, JSON
+  // [machine, path] -> { text, original }). What is still there opens in the editor, unsaved,
+  // where it is kept from now on.
+  adoptDrafts(cx) {
+    const drafts = store().drafts;
+    if (!(drafts instanceof Map) || !drafts.size) return;
+    for (const [key, draft] of drafts) {
+      try {
+        const [on, path] = JSON.parse(key);
+        if (typeof path === "string" && typeof draft?.text === "string" && !this.editor.unsaved(path, on))
+          this.editor.load({ path, on: on ?? null, draft: draft.text, base: draft.original ?? null, pinned: false }, cx, false);
+      } catch {}
+    }
+    drafts.clear();
+    this.editor.store();
+  }
+
+  // The panel is going (or the app): the editor keeps what was typed for the next time.
+  async close() {
+    if (this.editor) await this.editor.close();
+  }
+
+  // A key command (keys.js, or keys.json's section mod:file-transfer).
+  command(name, cx) {
+    if (name === "undo") return this.undo(cx);
+    if (name === "files") return this.showTree(cx);
+    if (name === "copy-path" || name === "copy-relative-path") {
+      if (!this.editing) return this.copySelected(cx, name === "copy-relative-path");
+    }
+    if (name === "delete") return this.editing ? undefined : this.removeSelected(cx);
+    if (name === "focus") return this.editing ? this.editor.focus() : this.handle.focus();
+    if (!this.editing) {
+      // From the tree, the editor's commands that make sense without a file shown go to it.
+      if (name === "reveal") return;
+      if (!this.editor.docs.length) return;
+      if (!["close", "close-all", "save"].includes(name)) return;
+    }
+    this.editor.command(name, cx);
+  }
+
+  // ---- what the editor asks of the panel (editor.js `host`) ----------------
+
+  editorShown() { this.editing = true; }
+
+  editorClosed() {
+    this.editing = false;
+    this.handle?.focus();
+  }
+
+  // Back to the tree; the files stay open.
+  showTree(cx) {
+    this.editing = false;
+    this.handle.focus();
+    cx?.notify();
+  }
+
+  // Back to the editor, at the file it showed.
+  showEditor(cx) {
+    if (!this.editor.docs.length) return;
+    this.editing = true;
+    this.editor.focus();
+    cx?.notify();
+  }
+
+  // A path as the agents beside the tree read it: under the folder shown, or null.
+  relative(path, on) {
+    const root = this.root?.replace(/\/+$/, "");
+    if (!root || (on ?? null) !== (this.on ?? null) || !path.startsWith(root + "/")) return null;
+    return path.slice(root.length + 1);
+  }
+
+  // A tab's menu asked for one of the panel's own actions on its file.
+  fileAction(name, path, on, cx) {
+    if (name === "add-to-chat") this.addToChat([path], on, cx);
+    else if (name === "download") this.download([path], on, cx);
+    else if (name === "reveal") this.reveal(path, on, cx);
   }
 
   // ---- transfers ----------------------------------------------------------
 
-  // How files reach a machine: { method, remote } for transfer.sh.
+  // How files reach a machine: { method, remote, gzip } for transfer.sh. The
+  // probe also says whether both sides have gzip, so it runs for a forced
+  // method too; its answer is kept for ten minutes either way.
   async method(on) {
-    if (!on) return { method: "local", remote: "-" };
-    const s = store(), forced = props()?.method, cached = s.methods.get(on);
-    if (!forced && cached && Date.now() - cached.at < 600000) return cached;
-    let target = null;
-    try {
-      const r = await hc(["machine", "ls", "--json"]);
-      const machine = JSON.parse(r.stdout).machines?.find(m => m.name === on);
-      if (machine && !machine.via && typeof machine.target === "string") target = machine.target;
-    } catch {}
-    let method = "hc";
-    if (["rsync", "ssh", "hc"].includes(forced)) method = forced;
-    else if (target) {
-      const r = await exec("sh", [script(), "probe", target], { timeout: 45000 });
-      if (["rsync", "ssh"].includes(r.stdout.trim())) method = r.stdout.trim();
+    if (!on) return { method: "local", remote: "-", gzip: false };
+    const s = store(), forced = props()?.method;
+    if (forced === "hc") return { method: "hc", remote: on, gzip: false };
+    let found = s.methods.get(on);
+    if (!found || Date.now() - found.at >= 600000 || found.gzip === undefined) {
+      let target = null;
+      try {
+        const r = await hc(["machine", "ls", "--json"]);
+        const machine = JSON.parse(r.stdout).machines?.find(m => m.name === on);
+        if (machine && !machine.via && typeof machine.target === "string") target = machine.target;
+      } catch {}
+      let method = "hc", gzip = false;
+      if (target) {
+        const r = await exec("sh", [script(), "probe", target], { timeout: 45000 });
+        const [m, gz] = r.stdout.trim().split(/\s+/);
+        if (["rsync", "ssh"].includes(m)) { method = m; gzip = gz === "gz"; }
+      }
+      found = { method, target, gzip, at: Date.now() };
+      s.methods.set(on, found);
     }
-    if (!target) method = "hc";
-    const found = { method, remote: method === "hc" ? on : target, at: Date.now() };
-    if (!forced) s.methods.set(on, found);
-    return found;
+    let method = found.method;
+    if (["rsync", "ssh", "hc"].includes(forced)) method = forced;
+    if (!found.target) method = "hc";
+    return { method, remote: method === "hc" ? on : found.target, gzip: found.gzip };
+  }
+
+  // HFT_STREAMS for transfer.sh: the `streams` prop, 1 to 16, default 4.
+  streams() {
+    const n = Math.floor(Number(props()?.streams));
+    return Number.isFinite(n) && n >= 1 ? Math.min(16, n) : 4;
   }
 
   problem(job, error, cx) {
@@ -241,11 +436,11 @@ export default class FileTransfer extends View {
   upload(paths, folder, cx) {
     const context = this.context;
     if (!this.canTransfer() || !context?.cwd || !paths?.length) return;
-    const dest = folder ? `${context.cwd}/${folder}` : context.cwd, on = context.on;
+    const dest = folder ? ops.under(context.cwd, folder) : context.cwd, on = context.on;
     const names = paths.map(base), where = folder || base(context.cwd) || "/";
     const label = names.length === 1 ? names[0] : `${names.length} items`;
     const job = { dir: "up", on, dest, srcs: paths, label, where };
-    this.closeAsk();
+    this.ask = null;
     cx.spawn(async cx => {
       try {
         if (new Set(names).size !== names.length) throw new Error("Two of the picked items have the same name");
@@ -257,29 +452,33 @@ export default class FileTransfer extends View {
     });
   }
 
-  // A file or folder of the shown tree ("" is the whole folder) into a folder picked here.
-  download(path, cx) {
-    const context = this.context;
-    if (!this.canTransfer() || !context?.cwd) return;
-    const src = this.full(path), on = path && path === this.file ? this.fileOn : context.on, label = base(src) || "/";
-    this.closeAsk();
+  // Absolute paths on `on` into a folder picked here.
+  download(srcs, on, cx) {
+    if (!this.canTransfer() || !srcs?.length) return;
+    const names = srcs.map(p => base(p) || "/");
+    const label = names.length === 1 ? names[0] : `${names.length} items`;
+    this.ask = null;
     cx.spawn(async cx => {
-      let job = { dir: "down", on, srcs: [src], label, where: "" };
+      let job = { dir: "down", on: on ?? null, srcs, label, where: "" };
       try {
+        if (new Set(names).size !== names.length) throw new Error("Two of the chosen items have the same name");
         const dest = await pickFolder({ prompt: "Download here" });
         if (!dest) return;
         job = { ...job, dest, where: dest };
-        const taken = await existing(dest, [label], null);
-        if (taken.length) this.ask = { kind: "replace", job, text: `"${label}" is already in ${base(dest) || dest}. Replace?` };
+        const taken = await existing(dest, names, null);
+        if (taken.length) this.ask = { kind: "replace", job, text: `${taken.length === 1 ? `"${taken[0]}" is` : `${taken.length} items are`} already in ${base(dest) || dest}. Replace?` };
         else this.start(job, cx);
       } catch (e) { this.problem(job, e, cx); }
       finally { cx.notify(); }
     });
   }
 
+  // Asks the system's picker for files or a folder to upload into `folder` of the tree. A request
+  // is taken while the panel draws: the picker opens once that is over.
   pick(kind, folder, cx) {
-    this.closeAsk();
+    this.ask = null;
     cx.spawn(async cx => {
+      await cx.sleep(0);
       try {
         const picked = kind === "folder" ? await pickFolder({ prompt: "Upload" }) : await pickFiles({ prompt: "Upload", multiple: true });
         const paths = typeof picked === "string" ? [picked] : picked;
@@ -300,9 +499,10 @@ export default class FileTransfer extends View {
     }
     cx.spawn(async cx => {
       try {
-        const { method, remote } = await this.method(spec.on);
+        const { method, remote, gzip } = await this.method(spec.on);
         job.method = method;
-        const r = await exec("sh", [script(), "start", job.dirOf, method, spec.dir, remote, spec.dest, ...spec.srcs]);
+        const env = [`HFT_STREAMS=${this.streams()}`, `HFT_GZIP=${gzip ? 1 : 0}`];
+        const r = await exec("env", [...env, "sh", script(), "start", job.dirOf, method, spec.dir, remote, spec.dest, ...spec.srcs]);
         if (r.code !== 0) throw new Error(r.stderr || "Cannot start the transfer");
         job.state = "running";
       } catch (e) { job.state = "failed"; job.message = String(e?.message ?? e).slice(0, 300); }
@@ -350,7 +550,7 @@ export default class FileTransfer extends View {
     }
     if (job.state !== "failed") exec("sh", [script(), "clean", job.dirOf]).catch(() => {});
     // An upload changed the tree; a machine's folder has no watch to say so.
-    if (up && this.context) { this.context.catchUp = true; this.refresh(cx); }
+    if (up && this.context) this.refresh(cx, true);
   }
 
   cancel(job, cx) {
@@ -369,8 +569,37 @@ export default class FileTransfer extends View {
   // transfer.sh needs sh, tar and friends on this computer.
   canTransfer() { return window()?.platform !== "windows"; }
 
+  // ---- the agent's chat ----------------------------------------------------
+
+  // Types "@path " for each path (absolute, on `on`) into the chat of the current tab: the agent
+  // focused last there, else the focused terminal. A path under the folder shown is written from
+  // there, as the agents beside the tree read it. Herdr has no way to type text into a terminal,
+  // so it goes through the clipboard, which is put back after.
+  addToChat(paths, on, cx) {
+    const f = focused(), here = agents().filter(a => a.tab === f?.tab);
+    const agent = here.find(a => a.address === f?.terminal) ?? here.find(a => a.focused) ?? [...here].sort((a, b) => b.seq - a.seq)[0];
+    const terminal = agent?.address ?? f?.terminal;
+    if (!terminal) { notify({ title: "No chat to add to", body: "Open an agent or a terminal in this tab first.", level: "warning" }); return; }
+    const text = paths.map(path => {
+      const rel = this.relative(path, on) ?? (path === this.root?.replace(/\/+$/, "") && (on ?? null) === (this.on ?? null) ? "." : path);
+      return `@${/\s/.test(rel) ? `"${rel}"` : rel} `;
+    }).join("");
+    const before = cx.read_from_clipboard();
+    try {
+      run("pane.focus", { terminal });
+      cx.write_to_clipboard(text);
+      run("terminal.paste");
+    } catch (e) {
+      notify({ title: "Could not add to the chat", body: String(e?.message ?? e).slice(0, 300), level: "error" });
+    }
+    cx.timer.after(500, cx => { if (before !== undefined && cx.read_from_clipboard() === text) cx.write_to_clipboard(before); });
+  }
+
   // ---- the tree -----------------------------------------------------------
 
+  // Refreshes when it is time to: the window came back to the front after something changed,
+  // the folder changed and the last scan's wait is over, or the poll is due. Never while the
+  // window isn't active, or while a load runs.
   refreshIfDue(cx) {
     const active = window()?.active !== false, context = this.context;
     const refocused = active && this.windowActive === false;
@@ -382,7 +611,8 @@ export default class FileTransfer extends View {
     if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt) this.refresh(cx);
   }
 
-  watch(root, context, cx) {
+  // Watches the folder shown (here only), for as long as it is shown.
+  watchRoot(root, context, cx) {
     if (context.on || context.watch?.root === root) return;
     context.watch?.pending?.cancel();
     const watch = { root };
@@ -392,6 +622,7 @@ export default class FileTransfer extends View {
         while (this.context === context && context.watch === watch) {
           watch.pending = watchFolder(root);
           const paths = await watch.pending;
+          // A cancelled watch answers with nothing.
           if (paths.length && context.watch === watch && this.current(context)) {
             context.dirtyAt = Date.now() + 1;
             this.refreshIfDue(cx);
@@ -409,28 +640,47 @@ export default class FileTransfer extends View {
 
   async loadFolder(path, context) {
     const { on, cwd: root } = context;
-    const entries = await directory(path ? `${root}/${path}` : root, on);
+    const cwd = path ? ops.under(root, path) : root;
+    const entries = await directory(cwd, on);
+    for (const entry of entries) {
+      if (!entry.gitMarker) continue;
+      if (!this.current(context) || (path && !this.folders.has(path))) return;
+      entry.repo = await gitRoot(ops.under(cwd, entry.name), on, true);
+    }
     if (!this.current(context) || (path && !this.folders.has(path))) return;
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
     this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
     if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
   }
 
-  refresh(cx) {
+  entry(path) {
+    const name = ops.base(path);
+    return this.entries.get(ops.parent(path))?.find(entry => entry.name === name);
+  }
+
+  // `force`: this panel just changed a file. The scan is then made after the change, also while
+  // the window isn't active.
+  refresh(cx, force = false) {
     const { cwd, on } = location(), next = key();
     const visiting = next !== this.context?.key;
     if (visiting) {
       if (this.context) {
-        this.saved.set(this.context.key, { folders: this.folders, ...this.stashTabs() });
+        this.saved.set(this.context.key, { folders: this.folders });
+        // At most 64 folders can have a watch waiting: the one no longer shown lets go.
         this.context.watch?.pending?.cancel();
       }
+      this.cursor = this.scrollTo = null;
       const saved = this.saved.get(next);
       this.context = { key: next, cwd, on, dirtyAt: 0 }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
-      this.pending = new Set(); this.marks = {}; this.tabs = saved?.tabs ?? []; this.tab = null; this.error = null; this.limited = false;
-      this.loading = false; this.closeAsk();
-      if (saved?.active && this.tabs.includes(saved.active)) this.activate(saved.active, cx);
-      // A Ctrl-click also moves the focus: the file it asked for wins over what was saved.
-      if (this.linked && Date.now() < this.linked.until) this.applyLink(cx);
+      this.pending = new Set(); this.git = EMPTY_GIT; this.nestedGit = new Map(); this.error = null; this.limited = false;
+      this.inIgnored = false; this.top = null; this.drag = null; this.over = null;
+      // What undo takes back, and what was selected, are of the folder that was shown.
+      this.last = null;
+      this.selection = new Set(); this.anchor = null;
+      this.loading = false; this.again = false;
+      if (this.ask?.kind !== "replace") this.ask = null;
+      // A Ctrl-click also moves the focus: the folder it asked for is revealed once shown.
+      if (this.want && Date.now() < this.want.until) this.applyWant(cx);
     }
     const context = this.context;
     const now = Date.now();
@@ -440,55 +690,409 @@ export default class FileTransfer extends View {
       context.pollAt = now + 10000;
       return;
     }
-    if (this.loading) return;
-    if (context.catchUp && !context.dirtyAt) context.dirtyAt = now + 1;
+    // A change that lands while a load runs is read by one more load, forced if any of the asks was.
+    if (this.loading) { this.again = this.again === "force" || force ? "force" : true; return; }
+    if (force || (context.catchUp && !context.dirtyAt)) context.dirtyAt = now + 1;
     const request = {
       after: visiting ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
       visiting,
-      urgent: visiting || context.catchUp,
-      allowInactive: visiting,
+      urgent: force || visiting || context.catchUp,
+      allowInactive: force || visiting,
     };
     context.catchUp = false;
     context.pollAt = context.watchAt = now + 10000;
+    // The scan, the watch and the git calls run for real: not in a check.
+    if (checking()) return;
     this.loading = true;
     this.limited = false;
     cx.spawn(async cx => {
       try {
-        this.watch(cwd, context, cx);
+        this.watchRoot(cwd, context, cx);
         const dirtyAtListing = context.dirtyAt;
         for (const path of ["", ...this.folders]) {
           if (!this.current(context)) return;
-          await this.loadFolder(path, context);
+          // Moved or deleted since the load began: there is nothing to list.
+          if (path && !this.folders.has(path)) continue;
+          await this.loadFolder(path, context).catch(e => { if (!path) throw e; this.folders.delete(path); });
         }
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+        const root = await gitRoot(cwd, on);
         if (!this.current(context)) return;
-        const marks = {};
+        const repos = new Map();
+        if (root) repos.set("", root);
+        for (const path of this.folders) {
+          const repo = this.entry(path)?.repo;
+          if (repo) repos.set(path, repo);
+        }
+        const nestedGit = new Map();
+        let git = EMPTY_GIT, watchAt = Infinity, pollAt = Infinity, deferredWatchAt = Infinity;
         let covered = dirtyAtListing;
-        if (top?.code === 0) {
-          const root = top.stdout.trim();
-          const scan = await repoStatus(root, on, request, cx, () => this.context === context);
+        for (const [path, repo] of repos) {
+          const scan = await repoStatus(repo, on, request, cx, () => this.context === context);
           if (!scan || !this.current(context)) return;
-          const { status, started, pollAt, watchAt } = scan;
+          const { status, started } = scan;
           context.lastStatus = started;
-          context.pollAt = pollAt;
-          context.watchAt = watchAt;
-          covered = Math.min(dirtyAtListing, started);
+          pollAt = Math.min(pollAt, scan.pollAt);
+          watchAt = Math.min(watchAt, scan.watchAt);
+          covered = Math.min(covered, started);
+          if (dirtyAtListing > started) deferredWatchAt = Math.min(deferredWatchAt, scan.watchAt);
+          // The scan reused began before what had to be seen: one more, at the next tick.
           if (request.urgent && request.after > started) context.catchUp = true;
-          if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
-            const xy = entry.slice(0, 2);
-            marks[`${root}/${entry.slice(3)}`] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
-          }
-        } else {
-          context.watchAt = Date.now();
+          if (path) nestedGit.set(path, gitMarks(status, ops.under(cwd, path), repo));
+          else git = gitMarks(status, root);
         }
-        if (!this.current(context)) return;
+        // Retry a watch that reused an older scan when that repository's cooldown ends.
+        context.watchAt = Number.isFinite(deferredWatchAt) ? deferredWatchAt : Number.isFinite(watchAt) ? watchAt : Date.now();
+        context.pollAt = Number.isFinite(pollAt) ? pollAt : Date.now() + 10000;
         if (context.dirtyAt <= covered) context.dirtyAt = 0;
-        this.marks = marks; this.error = null;
+        this.git = git; this.nestedGit = nestedGit; this.top = root; this.error = null;
+        this.inIgnored = [...git.ignored].some(path => ops.within(cwd, path));
       } catch (e) { if (this.current(context)) this.error = String(e); }
       finally {
-        if (this.context === context) this.loading = false;
+        if (this.context === context) {
+          this.loading = false;
+          if (this.again) { const forced = this.again === "force"; this.again = false; this.refresh(cx, forced); }
+        }
         cx.notify();
       }
+    });
+  }
+
+  // The menu is this mod again, as a popup (menu.js). No entry means the folder shown.
+  menu(entry) {
+    if (!this.root) return;
+    const project = this.top ?? this.root;
+    const m = {
+      root: this.root, on: this.on, path: entry?.path ?? null, dir: Boolean(entry?.dir),
+      project, repo: this.top, tab: focused()?.tab ?? null, diff: entry?.diff ?? null, history: entry?.history ?? null,
+      transfer: this.canTransfer(),
+      // Several selected: all of them (Copy Path), and the outermost (the Trash, Copy).
+      ...(entry?.paths ? { paths: entry.paths, selection: entry.selection } : {}),
+    };
+    // A popup is as tall as its items; height is only the most.
+    if (any(m)) openOverlay({ mod: MOD, kind: "popup", width: 236, height: 620, props: { menu: m } });
+  }
+
+  // Runs what the menu, a dialog, a drop or a key asked for (ops.js), then shows what became of
+  // it. A request for several items is run one item at a time (selection.js `steps()`), and undo
+  // takes all of it back at once.
+  act(r, cx) {
+    // The panel's own: transfers, and the chat. Only for the folder shown, which they name.
+    if (r.op === "upload" || r.op === "download" || r.op === "chat" || r.op === "add" || r.op === "pick") {
+      if (r.root !== this.root || (r.on ?? null) !== (this.on ?? null)) return notify({ title: "The folder shown has changed", body: "Try again from the tree", level: "warning" });
+      if (r.op === "upload") return this.pick(r.kind === "folder" ? "folder" : "files", r.to ?? "", cx);
+      if (r.op === "pick") return this.pick("files", r.to ?? "", cx);
+      if (r.op === "add") return this.upload(r.sources ?? [], r.to ?? "", cx);
+      const abs = (r.paths ?? []).map(p => p ? ops.under(r.root, p) : r.root.replace(/\/+$/, "") || "/");
+      if (r.op === "download") return this.download(abs, r.on, cx);
+      return this.addToChat(abs, r.on, cx);
+    }
+    if (r.op === "paste") return this.bring(r, cx);
+    // These change no file: the tree, and what undo takes back, stay as they are.
+    const quiet = r.op === "open" || r.op === "clip";
+    // One change at a time: one begun while another runs could act on a name the first is
+    // about to change, and the editor would hear of the two out of order.
+    if (!quiet && this.changing) return notify({ title: "Still busy", body: "Wait for the last change in Files to finish" });
+    // While a change runs there is nothing to take back: not the one before it either, which
+    // is no longer the last. If it fails, and nothing else began meanwhile, that one is again.
+    const before = this.last, turn = quiet ? this.turn : ++this.turn;
+    if (!quiet) { this.last = null; this.changing = true; }
+    const list = steps(r);
+    cx.spawn(async cx => {
+      try { await this.runSteps(r, list, quiet, before, turn, cx); }
+      finally { if (!quiet) this.changing = false; }
+    });
+  }
+
+  // act()'s work, one step after another.
+  async runSteps(r, list, quiet, before, turn, cx) {
+    const done = [], missed = [];
+    for (const step of list) {
+      const result = await ops.perform(step);
+      if (result.error) { missed.push({ step, result }); continue; }
+      done.push({ step, result });
+      if (quiet) continue;
+      if (step.root === this.root && (step.on ?? null) === (this.on ?? null)) {
+        if (step.op === "move") this.moved(step.from, step.to); else if (step.op === "trash") this.gone(step.from);
+        else if (step.op === "delete") for (const path of step.paths) this.gone(path);
+        else if (step.op === "make") this.made(step.to, Boolean(step.dir));
+      }
+      if (list.length > 1) cx.notify();
+    }
+    // The editor goes on with a file it has open under its new name; one gone closes.
+    this.tellEditor(done.map(d => d.step), cx);
+    if (missed.length) {
+      const { step, result } = missed[0];
+      if (list.length === 1) notify({ title: result.title ?? failed(step), body: result.error, level: "error" });
+      else notify({ title: failedMany(step, missed.length, list.length), body: `“${ops.base(step.from ?? step.to ?? "")}”: ${result.error}`, level: "error" });
+    }
+    if (quiet) {
+      if (done.length && r.op === "clip") notify(r.paths?.length > 1
+        ? { title: `Copied ${r.paths.length} items`, body: `Paste them in ${ops.filesApp()}, or in a folder here` }
+        : { title: `Copied “${ops.base(r.from ?? r.paths?.[0] ?? "")}”`, body: `Paste it in ${ops.filesApp()}, or in a folder here` });
+      return cx.notify();
+    }
+    // Only the last thing done can be taken back: after a duplicate, nothing can.
+    if (turn === this.turn) {
+      if (done.length) { this.last = undoOf(done, reverse); this.lastAt = Date.now(); }
+      // A permanent delete that failed may still have deleted some of its paths: the files
+      // changed since the record before it, so that record is not brought back.
+      else if (!r.undo && r.op !== "delete") this.last = before;
+    }
+    if (done.length) {
+      const first = done[0].step;
+      // A new file is made to be written: it opens in the editor.
+      if (first.op === "make" && !first.dir && first.root === this.root && (first.on ?? null) === (this.on ?? null)) this.open(first.to, false, cx);
+      this.report(done.map(d => d.step), turn === this.turn && Boolean(this.last));
+    }
+    this.refresh(cx, true);
+    cx.notify();
+  }
+
+  // Says what a change did (`done`: the steps that worked, all of one kind). A drop and the Trash
+  // are easy to do by accident: they say what went where, and the undo key when there is
+  // something to take back (`undoable`). An undo says what it did.
+  report(done, undoable) {
+    const r = done[0], n = done.length, key = undoable ? undoKey() : null;
+    const body = (...parts) => [...parts, key && `${key} to undo`].filter(Boolean).join(" · ");
+    const where = ops.parent(r.to ?? "") || ops.base(r.root), name = ops.base(r.to ?? "");
+    if (r.op === "trash") {
+      const trash = ops.trashName();
+      if (n === 1) notify({ title: `Moved “${ops.base(r.from)}” to the ${trash}`, body: body() });
+      else notify({ title: `Moved ${n} items to the ${trash}`, body: body(names(done.map(d => d.from))) });
+    }
+    else if (r.op === "delete") notify(r.paths.length === 1
+      ? { title: `Deleted “${ops.base(r.paths[0])}”`, body: "For good: there is no Trash here" }
+      : { title: `Deleted ${r.paths.length} items`, body: `${names(r.paths)}, for good: there is no Trash here` });
+    else if (r.dropped) notify(n === 1 ? { title: `Moved “${name}”`, body: body(`to ${where}`) } : { title: `Moved ${n} items`, body: body(`to ${where}`) });
+    else if (r.op === "restore") notify(n === 1 ? { title: `Put “${name}” back`, body: `in ${where}` } : { title: `Put ${n} items back`, body: names(done.map(d => d.to)) });
+    else if (r.undo && n > 1) notify({ title: `Moved ${n} items back`, body: names(done.map(d => d.to)) });
+    else if (r.undo && ops.parent(r.from) === ops.parent(r.to)) notify({ title: `Renamed “${ops.base(r.from)}” back`, body: `to “${name}”` });
+    else if (r.undo) notify({ title: `Moved “${name}” back`, body: `to ${where}` });
+  }
+
+  // The editor goes on with a file it has open under its new name, and closes one that is gone
+  // (unless it has unsaved text). All the steps of one request are on one machine.
+  tellEditor(done, cx) {
+    const moved = done.filter(s => s.op === "move" || s.op === "restore");
+    if (moved.length) this.editor.moved(moved.map(r => ({ from: r.op === "restore" ? r.trashed : ops.under(r.root, r.from), to: ops.under(r.root, r.to) })), moved[0].on ?? null, cx);
+    const gone = done.filter(s => s.op === "trash" || s.op === "delete");
+    if (gone.length) this.editor.gone(gone.flatMap(r => r.op === "trash" ? [ops.under(r.root, r.from)] : r.paths.map(p => ops.under(r.root, p))), gone[0].on ?? null, cx);
+  }
+
+  // Copies the files on the clipboard (macOS and Windows) into the folder `r.to`. Each keeps its
+  // name, and is refused if taken.
+  bring(r, cx) {
+    cx.spawn(async cx => {
+      const got = await ops.clipboardFiles();
+      if (got.error) return notify({ title: "Couldn't paste", body: got.error, level: "error" });
+      if (!got.paths.length) return notify({ title: "Nothing to paste", body: `The clipboard holds no files: copy some in ${ops.filesApp()} first` });
+      const made = [], missed = [];
+      // As in act(): nothing to take back while this runs, nor after it unless it all failed.
+      const before = this.last, turn = ++this.turn;
+      this.last = null;
+      for (const source of got.paths) {
+        const done = await ops.perform({ op: "add", root: r.root, on: r.on, to: r.to, source });
+        // A file from File Explorer has `\` between its parts: `base` looks for `/`.
+        if (done.error) missed.push({ name: ops.base(ops.slashes(source)), error: done.error }); else made.push(done.name);
+      }
+      if (made.length) {
+        // The folder that took them opens, so they are seen.
+        if (r.to && r.root === this.root && (r.on ?? null) === (this.on ?? null)) this.folders.add(r.to);
+        notify({ title: made.length === 1 ? `Copied “${made[0]}”` : `Copied ${made.length} items`, body: `to ${r.to || ops.base(r.root)}` });
+      }
+      else if (turn === this.turn) this.last = before;
+      if (missed.length) notify({ title: missed.length === 1 ? `Couldn't copy “${missed[0].name}”` : `Couldn't copy ${missed.length} items`, body: missed[0].error, level: "error" });
+      this.refresh(cx, true);
+      cx.notify();
+    });
+  }
+
+  // Files dragged in from outside the app were let go over the folder `to`: uploaded there.
+  dropped(paths, to, cx) {
+    this.drag = null;
+    this.over = null;
+    this.upload(paths, to, cx);
+  }
+
+  // The rows a key acts on: the ones selected, in the order drawn, else the keyboard's row.
+  // `outer`: a folder selected with something inside it stands for both (what moves or goes).
+  chosen(outer) {
+    const picked = this.selection?.size ? ordered(this.tree, this.selection) : [];
+    if (picked.length) return outer ? outermost(picked) : picked;
+    return this.cursor && this.tree.includes(this.cursor) ? [this.cursor] : [];
+  }
+
+  // The keys copy-path and copy-relative-path: the paths of the rows selected (one a line), else
+  // of the keyboard's row. Only while the tree has the keyboard.
+  copySelected(cx, relative) {
+    if (!this.root || !this.handle.is_focused()) return;
+    const paths = this.chosen(false);
+    if (paths.length) ops.copyPaths(cx, this.root, paths, relative);
+  }
+
+  // The key `delete`: the rows selected, else the keyboard's row, go to the Trash at once, as in
+  // Finder (undo brings them back); where there is none (Linux, another machine) they are
+  // deleted for good, after a question. Only while the tree has the keyboard.
+  removeSelected(cx) {
+    if (!this.root || !this.handle.is_focused()) return;
+    const paths = this.chosen(true);
+    if (!paths.length) return;
+    if (ops.canTrash(this.on)) this.act(paths.length === 1
+      ? { op: "trash", root: this.root, on: this.on, from: paths[0] }
+      : { op: "trash", root: this.root, on: this.on, paths }, cx);
+    else askToDelete(this.root, this.on, paths.map(path => ({ path, dir: Boolean(this.entry(path)?.dir) })));
+  }
+
+  // Takes back the last move, rename or Trash, once.
+  undo(cx) {
+    if (this.changing) return notify({ title: "Still busy", body: "Wait for the last change in Files to finish" });
+    const r = this.last;
+    this.last = null;
+    if (r && Date.now() - this.lastAt < UNDO_FOR) this.act(r, cx);
+  }
+
+  // No drag is under way, whatever was pressed before.
+  still(cx) {
+    if (!this.drag && !this.over) return;
+    this.drag = null;
+    this.over = null;
+    cx.notify();
+  }
+
+  // An entry has a new path: what was open in it stays open, and it shows in its new place
+  // at once (the reload that follows only confirms it).
+  moved(from, to) {
+    const swap = path => path === from ? to : path.startsWith(from + "/") ? to + path.slice(from.length) : path;
+    if (this.cursor) this.cursor = swap(this.cursor);
+    if (this.anchor) this.anchor = swap(this.anchor);
+    if (this.selection?.size) this.selection = new Set([...this.selection].map(swap));
+    const entry = this.take(from);
+    this.folders = new Set([...this.folders].map(swap));
+    this.entries = new Map([...this.entries].map(([path, list]) => [swap(path), list]));
+    const list = this.entries.get(ops.parent(to));
+    if (entry && list) {
+      list.push({ ...entry, name: ops.base(to) });
+      list.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+    }
+  }
+
+  // A new entry: the folder it is in opens, so it is seen, and it shows there at once.
+  made(path, dir) {
+    const into = ops.parent(path), list = this.entries.get(into);
+    if (into) this.folders.add(into);
+    if (list && !list.some(e => e.name === ops.base(path))) {
+      list.push({ name: ops.base(path), dir });
+      list.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+    }
+  }
+
+  gone(path) {
+    if (this.cursor && ops.within(this.cursor, path)) this.cursor = ops.parent(path);
+    if (this.selection?.size) this.selection = new Set([...this.selection].filter(p => !ops.within(p, path)));
+    this.take(path);
+    for (const folder of [...this.folders]) if (ops.within(folder, path)) { this.folders.delete(folder); this.entries.delete(folder); }
+  }
+
+  // Takes an entry out of its folder's list, and returns it.
+  take(path) {
+    const list = this.entries.get(ops.parent(path)), at = list?.findIndex(e => e.name === ops.base(path)) ?? -1;
+    return at < 0 ? null : list.splice(at, 1)[0];
+  }
+
+  // What a press on the row `path` drags: the rows selected when it is one of several, a folder's
+  // own contents left out (it takes them with it), else that row alone.
+  grab(path, entry) {
+    const sel = this.selection ?? NONE;
+    const items = sel.size > 1 && sel.has(path)
+      ? outermost(ordered(this.tree, sel)).map(p => ({ path: p, name: ops.base(p), dir: Boolean(this.entry(p)?.dir) }))
+      : [{ path, name: entry.name, dir: Boolean(entry.dir) }];
+    return { path, name: entry.name, dir: entry.dir, items };
+  }
+
+  // A left press on a row. Cmd (Ctrl off macOS) adds it to the selection or takes it out, Shift
+  // selects the rows from the anchor to it: they only select, the release opens and folds
+  // nothing (`select`). A plain press on a row outside the selection selects it alone; on one of
+  // several selected it keeps them, for a drag of all of them. Either way the press begins a
+  // drag (see `release()`).
+  press(e, path, entry, cx) {
+    const m = e.modifiers ?? {}, flip = secondary(m), extend = Boolean(m.shift) && !flip;
+    const sel = this.selection ?? NONE;
+    this.scrollTo = null;
+    this.handle.focus();
+    this.over = null;
+    const at = { x: e.position.x, y: e.position.y };
+    if (flip || extend) {
+      // A range begins at the anchor while something is selected, else at the keyboard's row.
+      const from = sel.size && this.tree.includes(this.anchor) ? this.anchor : this.tree.includes(this.cursor) ? this.cursor : null;
+      if (extend) { this.selection = range(this.tree, from, path); this.anchor = from ?? path; }
+      else { this.selection = toggle(sel, path, from); this.anchor = path; }
+      this.cursor = path;
+      this.drag = this.selection.has(path) ? { ...this.grab(path, entry), ...at, select: true } : null;
+    } else {
+      if (!(sel.size > 1 && sel.has(path))) this.selection = new Set();
+      this.cursor = this.anchor = path;
+      this.drag = { ...this.grab(path, entry), ...at };
+    }
+    cx.notify();
+  }
+
+  // Every left press bubbles here, including on the header and tree padding. A row already
+  // started its own drag on this press. A drag from an earlier press is stale.
+  panelPress(e, cx) {
+    const d = this.drag;
+    if (d && (d.x !== e.position.x || d.y !== e.position.y)) this.still(cx);
+  }
+
+  // A drag is over `dir`. It can land there unless it is where every entry dragged already is,
+  // or inside one of them.
+  aim(dir, cx) {
+    const d = this.drag;
+    const next = d && landing(d.items ?? [{ path: d.path, name: d.name, dir: d.dir }], dir) ? dir : null;
+    if (next === (this.over?.dir ?? null)) return;
+    this.over = next === null ? null : { dir: next };
+    cx.notify();
+  }
+
+  // The button went up: a drop where the drag was aimed, else a click on what was pressed. A
+  // click with Cmd or Shift (`select`) has selected and does nothing more; a plain one leaves the
+  // row alone selected and opens or folds it. One click on a file previews it in the editor (a
+  // tab the next one replaces); a double click keeps it open. Alt-click opens it on the editor's
+  // other side.
+  release(cx, path, clickCount, alt = false) {
+    const d = this.drag, o = this.over;
+    this.drag = null;
+    this.over = null;
+    if (d && o) this.drop(d, o.dir, cx);
+    else if (d && !d.moving && d.path === path && !d.select) {
+      this.selection = new Set();
+      if (d.dir) this.toggle(path, cx);
+      else this.open(path, clickCount === 1, cx, alt);
+    }
+    cx.notify();
+  }
+
+  // What was dragged lands in `dir`, every entry through MOVE, one at a time. Checked first, all
+  // of them (selection.js `plan()`): a name taken, two of one name, a folder into itself refuse
+  // the whole drop, so it never stops halfway for a reason seen before it began.
+  drop(d, dir, cx) {
+    const items = d.items ?? [{ path: d.path, name: d.name, dir: d.dir }];
+    const folds = !this.on && ["macos", "windows"].includes(window()?.platform);
+    const { root, on, context } = this;
+    const go = (listing, cx) => {
+      const p = plan(items, dir, listing, folds);
+      if (p.error) return notify({ title: items.length === 1 ? "Couldn't move it" : `Couldn't move ${items.length} items`, body: p.error, level: "error" });
+      if (p.moves.length === 1) this.act({ op: "move", root, on, from: p.moves[0].from, to: p.moves[0].to, dropped: true }, cx);
+      else if (p.moves.length) this.act({ op: "move", root, on, moves: p.moves, dropped: true }, cx);
+    };
+    if (items.length === 1) return go(this.entries.get(dir), cx);
+    cx.spawn(async cx => {
+      let listing;
+      try { listing = await directory(dir ? ops.under(root, dir) : root, on); }
+      catch (e) { return notify({ title: `Couldn't move ${items.length} items`, body: `${dir || "The top folder"} could not be read: ${e}`, level: "error" }); }
+      // The panel went on to another folder meanwhile: the drop was for the one it showed.
+      if (this.context !== context) return;
+      go(listing, cx);
+      cx.notify();
     });
   }
 
@@ -498,13 +1102,14 @@ export default class FileTransfer extends View {
         this.folders.delete(folder);
         this.entries.delete(folder);
       }
-    } else this.open(path, cx);
+    } else this.expand(path, cx);
     cx.notify();
   }
 
-  // Expands a folder of the tree and loads what is in it.
-  open(path, cx) {
+  // Opens a folder of the tree and loads what is in it.
+  expand(path, cx) {
     this.folders.add(path);
+    if (this.entry(path)?.repo) return this.refresh(cx);
     if (this.entries.has(path) || this.pending.has(path)) return;
     const context = this.context;
     this.pending.add(path);
@@ -515,9 +1120,201 @@ export default class FileTransfer extends View {
     });
   }
 
-  // A path of the tree ("" is its root) as an absolute path. A file opened
-  // from a terminal link outside the tree already is one.
-  full(path) { return !path ? this.root : isAbs(path) ? path : `${this.root}/${path}`; }
+  // Opens a file of the tree in the editor. `temporary`: a preview tab, which the next one
+  // replaces. `aside`: on the editor's other side.
+  open(path, temporary, cx, aside = false) {
+    if (!this.root) return;
+    this.editor.open({ path: ops.under(this.root, path), on: this.on ?? null, temporary, aside }, cx);
+  }
+
+  // The row that stands for the file the editor shows: the file's own, or the closed folder it
+  // is in, the topmost one. A path under the folder shown, or null.
+  activeFile() {
+    const s = this.editor.current();
+    return s ? this.relative(s.path, s.on) : null;
+  }
+
+  shown(path) {
+    if (!path) return null;
+    for (let at = path.indexOf("/"); at >= 0; at = path.indexOf("/", at + 1)) {
+      if (!this.folders.has(path.slice(0, at))) return path.slice(0, at);
+    }
+    return path;
+  }
+
+  // Shows the tree with the file or folder at `path` (absolute, on `on`) in sight, its folders
+  // open, and the keyboard on its row.
+  reveal(path, on, cx) {
+    const rel = this.relative(path, on);
+    if (rel === null) return notify({ title: "Cannot reveal this file", body: "It must be inside the folder shown in Files." });
+    for (let i = rel.indexOf("/"); i >= 0; i = rel.indexOf("/", i + 1)) this.folders.add(rel.slice(0, i));
+    this.editing = false;
+    this.handle.focus();
+    this.cursor = this.scrollTo = rel;
+    this.refresh(cx, true);
+    cx.notify();
+  }
+
+  treeKey(e, cx) {
+    if (!this.handle.is_focused()) return;
+    const m = e.modifiers ?? {};
+    const at = this.tree.indexOf(this.cursor), path = this.tree[at];
+    // Shift+↑/↓: the selection grows or shrinks from the anchor to the row the keyboard moves to.
+    if (m.shift && !m.control && !m.alt && !m.platform && (e.key === "up" || e.key === "down")) {
+      if (!this.tree.length) return;
+      const next = this.tree[Math.max(0, Math.min(this.tree.length - 1, at + (e.key === "down" ? 1 : -1)))];
+      const from = this.selection?.size && this.tree.includes(this.anchor) ? this.anchor : path ?? next;
+      this.anchor = from;
+      this.selection = range(this.tree, from, next);
+      this.cursor = next;
+      this.scroll.scroll_to_item(this.tree.indexOf(next));
+      cx.stop_propagation();
+      cx.notify();
+      return;
+    }
+    if (Object.values(m).some(Boolean)) return;
+    let next = path;
+    if (e.key === "escape") {
+      if (!this.selection.size) return;
+    } else if (!this.tree.length) return;
+    else if (e.key === "down" || e.key === "up") {
+      next = this.tree[Math.max(0, Math.min(this.tree.length - 1, at + (e.key === "down" ? 1 : -1)))];
+    } else if (e.key === "left") {
+      if (this.folders.has(path)) this.toggle(path, cx);
+      else if (path) next = ops.parent(path) || path;
+    } else if (e.key === "right" || e.key === "enter") {
+      if (this.entry(path ?? "")?.dir) {
+        if (e.key === "enter" || !this.folders.has(path)) this.toggle(path, cx);
+        else if (ops.parent(this.tree[at + 1] ?? "") === path) next = this.tree[at + 1];
+      } else if (path && e.key === "enter") this.open(path, false, cx);
+    } else if (e.key === "space") {
+      // Space previews the file under the keyboard, and the keyboard stays in the tree.
+      if (path && !this.entry(path)?.dir) { this.open(path, true, cx); this.editing = false; this.handle.focus(); }
+    } else return;
+    if (next) { this.cursor = next; this.scroll.scroll_to_item(this.tree.indexOf(next)); }
+    // A plain arrow leaves the keyboard's row alone selected (none drawn as selected), as a click.
+    if (e.key !== "enter") { this.selection = new Set(); this.anchor = this.cursor; }
+    cx.stop_propagation();
+    cx.notify();
+  }
+
+  // `s`: what every row needs. { dark, parent: the folder's name, ignored: it is inside an
+  // ignored folder, git: marks from the enclosing repo, highlight: the row to highlight }
+  rows(prefix, depth, out, t, s) {
+    if (out.length >= TOTAL || depth > 40) return out;
+    const d = this.drag, aim = this.over?.dir ?? null, sel = this.selection ?? NONE;
+    // Faded while dragged: the entry pressed, or all those a drag of several takes.
+    const dragged = d?.moving && !d.out ? new Set((d.items ?? [d]).map(i => i.path)) : NONE;
+    for (const entry of this.entries.get(prefix) ?? []) {
+      if (out.length >= TOTAL) break;
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path);
+      const absolute = ops.under(this.root, path);
+      const git = s.git, nested = entry.repo && open ? this.nestedGit.get(path) : null;
+      const change = git.marks[absolute];
+      // A folder's own mark (a submodule) counts as a change inside it.
+      let mark = (entry.dir ? git.changed[absolute] : null) ?? change?.mark;
+      if (nested?.rootMark) mark = mix(mark, nested.rootMark);
+      const ignored = s.ignored || git.ignored.has(absolute);
+      const fileIconPath = entry.dir ? folderIcon(entry.name, s.parent, open, s.dark) : fileIcon(entry.name, s.parent, s.dark);
+      // A drop goes into the folder the pointer is on, or the one the file under it is in.
+      const into = entry.dir ? path : prefix;
+      const target = aim !== null && aim !== "" && ops.within(path, aim);
+      // Selected with Cmd, Ctrl or Shift: its own color, apart from the editor's file and the hover.
+      const picked = sel.has(path);
+      const draft = !entry.dir && this.editor.unsaved(absolute, this.on);
+      const hovered = this.hover === path && this.canTransfer() && !this.drag;
+      this.tree.push(path);
+      out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(hovered ? 4 : 8).gap(7).items_center().rounded(7).cursor_pointer()
+        .when(target, el => el.bg(path === aim ? t.selected : t.hover))
+        .when(!target && picked, el => el.bg(t.selection))
+        .when(!target && !picked && path === s.highlight, el => el.bg(t.selected))
+        .when(!target && !picked && path !== s.highlight, el => el.hover(st => st.bg(t.hover)))
+        .when(dragged.has(path), el => el.opacity(0.5))
+        // Herdr's file drag: the name follows the pointer, and a terminal takes it as a path:
+        // all those selected, from one of them. The move within the list is this panel's own,
+        // on the same press.
+        .drag_paths(picked && s.dragAll ? s.dragAll : [absolute], { on: this.on ?? null })
+        .on_hover((over, cx) => { if (over) this.hover = path; else if (this.hover === path) this.hover = null; cx.notify(); })
+        .on_mouse_down("left", (e, cx) => this.press(e, path, entry, cx))
+        .on_mouse_move((e, cx) => { if (this.drag) { this.stir(e, cx); this.aim(into, cx); } })
+        // The drop is on this row, wherever the last move was seen. A drop from the desktop never
+        // gets here: on_drop runs first, and stops the release.
+        .on_mouse_up("left", (e, cx) => { this.aim(into, cx); this.release(cx, path, e.click_count, Boolean(e.modifiers?.alt)); })
+        .on_mouse_down("right", (_e, cx) => {
+          // One of several selected: the menu is for all of them.
+          if (sel.size > 1 && sel.has(path)) {
+            const paths = ordered(this.tree, sel);
+            const selection = outermost(paths).map(p => ({ path: p, dir: Boolean(this.entry(p)?.dir) }));
+            return this.menu({ paths, selection });
+          }
+          // Any other row is selected alone, and has its own menu.
+          if (this.selection?.size) this.selection = new Set();
+          this.cursor = this.anchor = path;
+          cx?.notify();
+          const diff = !entry.dir && change ? { root: git.checkout, path: change.path, group: change.group } : null;
+          // A file git has: not one it ignores, and not a new one (mark A), which no commit changed.
+          const tracked = !entry.dir && git.root && !ignored && change?.mark !== "A" && absolute.startsWith(`${git.root}/`);
+          const history = tracked ? { root: git.checkout, path: absolute.slice(git.root.length + 1) } : null;
+          this.menu({ path, dir: entry.dir, diff, history });
+        })
+        .on_drop((e, cx) => { cx.stop_propagation(); this.dropped(e.paths, into, cx); })
+        .child(entry.dir ? svg(icon(`chevron-${open ? "down" : "right"}`)).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
+        .child(image(fileIconPath).size(16).flex_none().when(ignored, el => el.opacity(0.45)))
+        .child(div().flex_1().min_w(0).truncate().text_color(ignored ? t.dim : t.foreground).child(entry.name))
+        .when(Boolean(entry.repo) && ignored, el => el.child(div().id(`repo-${path}`).size(14).flex_none()
+          .tooltip("Nested Git repository · ignored by the enclosing repository")
+          .child(image(`mods/${MOD}/icons/git.svg`).size(14))))
+        .when(draft, el => el.child(div().id(`draft-${path}`).text_size(10).text_color(t.accent).tooltip("Unsaved changes").child("●")))
+        // A file says what happened to it; a folder only that something inside changed.
+        .when(Boolean(mark), el => el.child(entry.dir ? div().size(7).mx(1).flex_none().rounded(4).bg(markColor(t, mark)) : div().text_size(11).text_color(markColor(t, mark)).child(mark)))
+        .when(hovered && entry.dir, el => el.child(this.button(`up-${path}`, "upload", `Upload into ${entry.name}`, t, cx => this.pick("files", path, cx))))
+        .when(hovered, el => el.child(this.button(`down-${path}`, "download", `Download ${entry.name}`, t, cx => this.download([absolute], this.on, cx)))
+          .child(this.button(`more-${path}`, "more", "Add to chat, rename, delete…", t, () => this.menu({ path, dir: entry.dir })))));
+      if (entry.dir && open) this.rows(path, depth + 1, out, t, { ...s, parent: entry.name, ignored: !entry.repo && ignored, git: entry.repo ? nested ?? EMPTY_GIT : git });
+    }
+    return out;
+  }
+
+  // The room under the list: a drop there goes to the top folder. Right-click: the folder shown.
+  tail() {
+    return div().id("files-tail").flex_1().min_h(24)
+      // A press here drags nothing: it also ends a drag whose release was never seen.
+      .on_mouse_down("left", () => { this.drag = null; this.over = null; })
+      .on_mouse_move((e, cx) => { if (this.drag) { this.stir(e, cx); this.aim("", cx); } })
+      .on_mouse_up("left", (_e, cx) => { this.aim("", cx); this.release(cx); })
+      // Taken here, not left to the list around it: a drop from the desktop is a release too,
+      // and this element's own on_drop runs before its on_mouse_up, and stops it.
+      .on_drop((e, cx) => { cx.stop_propagation(); this.dropped(e.paths, "", cx); })
+      .on_mouse_down("right", () => this.menu());
+  }
+
+  // The pointer moved, anywhere in the window, with an entry pressed: on_window_mouse_move on
+  // the panel's root, so `e.local_position` is against the panel's box (both in window pixels).
+  follow(e, cx) {
+    const d = this.drag;
+    if (!d) return;
+    // No button held: the release was never seen. What is left of it must not be a drop.
+    if (e.pressed_button !== "left") return this.still(cx);
+    this.stir(e, cx);
+    const l = e.local_position, b = e.bounds;
+    const out = l.x < 0 || l.y < 0 || l.x >= b.width || l.y >= b.height;
+    // The header is in the panel's pixels: at a zoom, the window has more of them.
+    if (out || l.y < HEAD * (Number(settings()?.zoom) || 1)) this.aim(null, cx);
+    if (out !== Boolean(d.out)) { d.out = out; cx.notify(); }
+  }
+
+  // The left button went up, anywhere in the window: every drag of this panel ends with it, once
+  // the release has been through the rows' own handlers, a step later.
+  ended(cx) {
+    const d = this.drag;
+    if (d) cx.timer.after(0, cx => { if (this.drag === d) this.still(cx); });
+  }
+
+  // The pointer moved with an entry pressed: far enough from the press, the drag is `moving`.
+  stir(e, cx) {
+    const d = this.drag;
+    if (!d.moving && Math.hypot(e.position.x - d.x, e.position.y - d.y) > DRAG_FROM) { d.moving = true; cx.notify(); }
+  }
 
   // ---- terminal links -----------------------------------------------------
 
@@ -528,578 +1325,53 @@ export default class FileTransfer extends View {
     this.linkId = req.id;
     // Shared values are kept across restarts: an old click is not a request.
     if (typeof req.path !== "string" || Date.now() - req.at > 15000) return;
-    this.linked = { req, until: Date.now() + 1500 };
-    this.applyLink(cx);
-  }
-
-  applyLink(cx) {
-    const { path, on = null, line, dir } = this.linked.req;
-    const root = this.root?.replace(/\/+$/, "") ?? null;
-    if (root !== null && on === (this.on ?? null) && path.startsWith(root + "/")) {
-      // In the tree: open the folders above it, so going back shows where it is.
-      const rel = path.slice(root.length + 1), parts = rel.split("/");
-      for (let i = 1; i < parts.length + (dir ? 1 : 0); i++) this.open(parts.slice(0, i).join("/"), cx);
-      this.show(dir ? null : rel, cx, { line });
-    } else if (!dir) this.show(path, cx, { on, line });
-  }
-
-  // ---- new folder, rename, delete -----------------------------------------
-
-  closeAsk() { this.input?.release(); this.input = null; this.ask = null; }
-
-  // The row's menu: what can be done with this file or folder.
-  // From a tab (tab: true) it only copies and adds: renaming is the tree's.
-  askActions(path, dir, cx, { tab = false } = {}) {
-    if (!this.root && !isAbs(path)) return;
-    this.closeAsk();
-    this.ask = { kind: "actions", path, dir, tab, name: base(path), text: base(path) };
-    cx.notify();
-  }
-
-  // A path of the tree as the agents beside it read it: from the folder they
-  // run in (the tree's root), or whole when it is outside it.
-  relative(path) { return isAbs(path) ? path : path || "."; }
-
-  copyPath(text, cx) {
-    cx.write_to_clipboard(text);
-    notify({ title: "Copied", body: text, level: "success", timeout: 2000 });
-    this.closeAsk(); cx.notify();
-  }
-
-  // Types "@path " into the chat of the current tab: the agent focused last
-  // there, else the focused terminal. Herdr has no way to type text into a
-  // terminal, so it goes through the clipboard, which is put back after.
-  addToChat(path, cx) {
-    const f = focused(), here = agents().filter(a => a.tab === f?.tab);
-    const agent = here.find(a => a.address === f?.terminal) ?? here.find(a => a.focused) ?? [...here].sort((a, b) => b.seq - a.seq)[0];
-    const terminal = agent?.address ?? f?.terminal;
-    this.closeAsk(); cx.notify();
-    if (!terminal) { notify({ title: "No chat to add to", body: "Open an agent or a terminal in this tab first.", level: "warning" }); return; }
-    const rel = this.relative(path), text = `@${/\s/.test(rel) ? `"${rel}"` : rel} `;
-    const before = cx.read_from_clipboard();
-    try {
-      run("pane.focus", { terminal });
-      cx.write_to_clipboard(text);
-      run("terminal.paste");
-    } catch (e) {
-      notify({ title: "Could not add to the chat", body: String(e?.message ?? e).slice(0, 300), level: "error" });
-    }
-    cx.timer.after(500, cx => { if (before !== undefined && cx.read_from_clipboard() === text) cx.write_to_clipboard(before); });
-  }
-
-  // Asks for a name: a new folder's (ask.kind "mkdir") or a new one for ask.path ("rename").
-  askName(ask, value, cx) {
-    if (!this.canTransfer() || !this.root) return;
-    this.closeAsk();
-    this.input = InputState.new({ value, placeholder: "Name" });
-    // Like a file manager: the name is selected, its extension is not.
-    const dot = ask.dir ? -1 : value.lastIndexOf(".");
-    if (value) this.input.set_selected_range({ start: 0, end: dot > 0 ? dot : value.length });
-    this.input.on("change", (_e, cx) => { if (this.ask?.error) this.ask.error = null; cx.notify(); });
-    this.input.on("submit", (_e, cx) => this.submitName(cx));
-    this.input.focus();
-    // The paths are fixed now, so a change of folder while asking cannot redirect it.
-    this.ask = { ...ask, on: this.on, target: this.full(ask.path) };
-    cx.notify();
-  }
-
-  askDelete(path, dir, cx) {
-    if (!path || !this.root) return;
-    this.closeAsk();
-    this.ask = { kind: "delete", path, dir, on: this.on, target: this.full(path),
-      text: `Delete "${base(path)}"${dir ? " and everything in it" : ""}? This cannot be undone.` };
-    cx.notify();
-  }
-
-  submitName(cx) {
-    const ask = this.ask;
-    if (!ask || !this.input || ask.busy) return;
-    const name = this.input.value().trim();
-    if (!name || name === "." || name === ".." || /[\/\0]/.test(name)) { ask.error = "A name cannot be empty, . or .. and cannot contain /"; cx.notify(); return; }
-    if (ask.kind === "rename") {
-      if (name === base(ask.path)) { this.closeAsk(); cx.notify(); return; }
-      const parent = ask.path.includes("/") ? ask.path.slice(0, ask.path.lastIndexOf("/")) : "";
-      const to = parent ? `${parent}/${name}` : name;
-      this.act(ask, RENAME, [ask.target, `${ask.target.slice(0, ask.target.lastIndexOf("/"))}/${name}`], () => this.moved(ask.path, to), cx);
-    } else {
-      this.act(ask, MKDIR, [`${ask.target}/${name}`], cx => { if (ask.path) this.open(ask.path, cx); }, cx);
-    }
-  }
-
-  // Runs one of the scripts where the folder is; the question stays open with the error if it fails.
-  act(ask, script, args, done, cx) {
-    const context = this.context;
-    ask.busy = true; ask.error = null;
+    const { path, on = null, line, dir } = req;
+    // Taken in a task, out of the draw.
     cx.spawn(async cx => {
-      try {
-        const r = await exec("sh", ["-c", script, "file-transfer", ...args], { on: ask.on, timeout: 600000 });
-        if (r.code !== 0) throw new Error(r.stderr.trim() || `Failed (exit code ${r.code})`);
-        if (this.ask === ask) this.closeAsk();
-        if (this.context === context) { done(cx); context.catchUp = true; this.refresh(cx); }
-      } catch (e) {
-        ask.busy = false; ask.error = String(e?.message ?? e).slice(0, 300);
-        if (this.ask !== ask) notify({ title: "File Transfer", body: ask.error, level: "error" });
-      } finally { cx.notify(); }
-    });
-    cx.notify();
-  }
-
-  // A path of the tree was renamed (to) or deleted (to: null): what was open under it follows.
-  moved(from, to) {
-    const under = path => path === from || path.startsWith(from + "/");
-    for (const folder of [...this.folders]) if (under(folder)) {
-      this.folders.delete(folder); this.entries.delete(folder);
-      if (to !== null) this.folders.add(to + folder.slice(from.length));
-    }
-    // Open tabs follow: a renamed file keeps its tab (and draft), a deleted one loses it.
-    for (const tab of [...this.tabs]) if (!isAbs(tab.path) && tab.on === this.on && under(tab.path)) {
-      const drafts = store().drafts, old = draftKey(tab.on, this.full(tab.path)), draft = drafts.get(old);
-      drafts.delete(old);
-      if (to === null) this.dropTab(tab);
-      else {
-        tab.path = to + tab.path.slice(from.length);
-        if (draft) drafts.set(draftKey(tab.on, this.full(tab.path)), draft);
+      await cx.sleep(0);
+      if (dir) {
+        // A folder is shown in the tree: the click also moves the focus, so the folder shown may
+        // change first; it is revealed once it is in sight (applyWant()).
+        this.want = { path, on, until: Date.now() + 1500 };
+        this.applyWant(cx);
+      } else {
+        this.editor.open({ path, on, select: line ? { line } : null }, cx);
       }
-    }
-  }
-
-  // ---- open files: tabs ---------------------------------------------------
-
-  // The shown tab's file: a path of the tree, or absolute for a file outside it.
-  get file() { return this.tab?.path ?? null; }
-  get fileOn() { return this.tab ? this.tab.on : this.on; }
-  get code() { return this.tab?.code ?? null; }
-  get original() { return this.tab?.original ?? null; }
-  get readonly() { return this.tab?.readonly ?? null; }
-  get saving() { return Boolean(this.tab?.saving); }
-  get fileError() { return this.tab?.error ?? null; }
-
-  // Opens a file in a tab and shows it (path null: back to the tree, tabs stay
-  // open). A single click opens a preview tab, which the next one replaces;
-  // `pin` (a double click) or an edit keeps it.
-  show(path, cx, { on = this.on, line, pin = false } = {}) {
-    if (!path) { this.tab = null; return; }
-    let tab = this.tabs.find(x => x.path === path && x.on === (on ?? null));
-    if (!tab) {
-      tab = { path, on: on ?? null, preview: !pin, code: null, original: null, readonly: null, saving: false, error: null, loading: false };
-      const preview = pin ? -1 : this.tabs.findIndex(x => x.preview && !this.dirty(x));
-      if (preview >= 0) { this.release(this.tabs[preview]); this.tabs.splice(preview, 1, tab); }
-      else this.tabs.splice(this.tab ? this.tabs.indexOf(this.tab) + 1 : this.tabs.length, 0, tab);
-      // Too many: the oldest tab without unsaved edits goes.
-      if (this.tabs.length > MAX_TABS) { const old = this.tabs.find(x => x !== tab && !this.dirty(x)); if (old) this.dropTab(old); }
-    } else if (pin) tab.preview = false;
-    this.activate(tab, cx, { line });
-  }
-
-  activate(tab, cx, { line } = {}) {
-    this.tab = tab;
-    if (!cx) return;
-    if (!tab.code) { if (!tab.loading) this.load(tab, cx, line); return; }
-    if (line >= 1) this.selectLine(tab, line);
-    else if (!this.dirty(tab)) this.recheck(tab, cx);
-    if (this.find) { if (tab.readonly) this.find.replace = false; this.search(null); }
-  }
-
-  // A text file opens in an editor; edits are kept as a draft until saved or discarded.
-  load(tab, cx, line) {
-    const target = this.full(tab.path), id = draftKey(tab.on, target);
-    tab.loading = true; tab.error = null;
-    cx.spawn(async cx => {
-      try {
-        const draft = store().drafts.get(id);
-        const disk = draft ? draft.original : await readTextFile(target, { on: tab.on });
-        if (!this.tabs.includes(tab) || tab.code) return;
-        if (disk === null) { tab.error = "This file is no longer available"; return; }
-        if (disk.includes("\0")) { tab.error = "Binary file · no text preview"; return; }
-        // Saving these would damage them, so they are only shown.
-        tab.readonly = disk.length > 400000 ? "Read-only · too large to edit here"
-          : disk.includes("�") ? "Read-only · not valid UTF-8" : null;
-        const text = draft?.text ?? disk, t = theme(), ext = tab.path.includes(".") ? tab.path.split(".").pop() : "txt";
-        tab.original = disk;
-        tab.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: Boolean(tab.readonly), ...indentOf(text),
-          value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
-          syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
-        tab.code.on("change", (_e, cx) => this.edited(tab, cx));
-        if (line >= 1) this.selectLine(tab, line);
-        if (this.find && this.tab === tab) { if (tab.readonly) this.find.replace = false; this.search(null); }
-      } catch { if (this.tabs.includes(tab)) tab.error = "Cannot preview this file (binary, too large, or unreadable)"; }
-      finally { tab.loading = false; cx.notify(); }
+      cx.notify();
     });
   }
 
-  // Select the line a terminal link named (path:line), which also brings it into view.
-  selectLine(tab, line) {
-    const lines = tab.code.value().split("\n"), at = Math.min(line, lines.length) - 1;
-    const start = lines.slice(0, at).reduce((n, l) => n + l.length + 1, 0);
-    tab.code.set_selected_range({ start, end: start + lines[at].length });
+  applyWant(cx) {
+    const { path, on } = this.want;
+    if (this.relative(path, on) === null) return;
+    this.want = null;
+    this.reveal(path, on, cx);
+    this.expand(this.relative(path, on), cx);
   }
 
-  // A tab shown again without edits picks up what changed on disk meanwhile.
-  recheck(tab, cx) {
-    if (tab.readonly || tab.checking) return;
-    tab.checking = true;
-    cx.spawn(async cx => {
-      try {
-        const disk = await readTextFile(this.full(tab.path), { on: tab.on });
-        if (typeof disk !== "string" || disk === tab.original || !tab.code || this.dirty(tab) || disk.includes("\0") || disk.length > 400000) return;
-        const at = tab.code.selected_range().start;
-        tab.original = disk;
-        tab.code.set_value(disk);
-        tab.code.set_selected_range({ start: Math.min(at, disk.length), end: Math.min(at, disk.length) });
-        if (this.find && this.tab === tab) this.search(null);
-      } catch {} finally { tab.checking = false; cx.notify(); }
-    });
-  }
-
-  release(tab) { tab.code?.release(); tab.code = null; }
-
-  // Removes a tab; if it was shown, its neighbour (or the tree) is shown instead.
-  dropTab(tab, cx) {
-    const at = this.tabs.indexOf(tab);
-    if (at < 0) return;
-    this.release(tab);
-    this.tabs.splice(at, 1);
-    if (this.tab === tab) {
-      const next = this.tabs[at] ?? this.tabs[at - 1] ?? null;
-      if (next) this.activate(next, cx); else this.tab = null;
-    }
-  }
-
-  // ✕ on a tab; with unsaved edits, asks first.
-  closeTab(tab, cx) {
-    if (this.dirty(tab)) {
-      this.closeAsk();
-      if (this.tab !== tab) this.activate(tab, cx);
-      this.ask = { kind: "unsaved", tab, text: `Save your changes to "${base(tab.path)}"?` };
-    } else this.dropTab(tab, cx);
-    cx.notify();
-  }
-
-  // Leaving a folder: its tabs are kept for coming back, without their editors (drafts keep the edits).
-  stashTabs() {
-    for (const tab of this.tabs) { this.release(tab); tab.loading = false; tab.saving = false; }
-    return { tabs: this.tabs, active: this.tab };
-  }
-
-  // The editor's text as it would be saved. Line endings stay as the file had them.
-  text(tab = this.tab) {
-    const value = tab.code.value();
-    return /\r\n/.test(tab.original) && !value.includes("\r") ? value.replace(/\n/g, "\r\n") : value;
-  }
-
-  edited(tab, cx) {
-    if (!tab.code || tab.original === null) return;
-    const drafts = store().drafts, id = draftKey(tab.on, this.full(tab.path)), text = this.text(tab);
-    if (text === tab.original) drafts.delete(id);
-    else { drafts.set(id, { text, original: tab.original }); tab.preview = false; }
-    if (this.find && this.tab === tab) this.search(null);
-    cx.notify();
-  }
-
-  // ---- find and replace ---------------------------------------------------
-
-  // Opens the find bar (with the replace row when `replace`). A selection on
-  // one line becomes the search, as in VS Code.
-  openFind(replace, cx) {
-    if (!this.code) return;
-    const f = this.find ??= this.newFind();
-    f.replace = replace && !this.readonly;
-    const r = this.code.selected_range(), selected = this.code.value().slice(r.start, r.end);
-    if (selected && !selected.includes("\n")) f.query.set_value(selected);
-    f.origin = r.start;
-    const field = f.replace && f.query.value() ? f.repl : f.query;
-    field.set_selected_range({ start: 0, end: field.value().length });
-    field.focus();
-    this.search(cx, { reveal: true });
-  }
-
-  newFind() {
-    const f = { query: InputState.new({ placeholder: "Find" }), repl: InputState.new({ placeholder: "Replace" }),
-      replace: false, case: false, word: false, regex: false, matches: [], at: -1, error: null, note: null, origin: 0, shiftAt: 0 };
-    f.query.on("change", (_e, cx) => this.search(cx, { reveal: true }));
-    // Enter goes to the next match; Shift+Enter (seen first by the bar's key handler) to the previous one.
-    f.query.on("submit", (_e, cx) => { if (Date.now() - f.shiftAt > 100) this.go(1, cx); });
-    f.repl.on("submit", (_e, cx) => this.replaceOne(cx));
-    return f;
-  }
-
-  closeFind(cx) {
-    this.find?.query.release(); this.find?.repl.release(); this.find = null;
-    this.code?.focus();
-    cx.notify();
-  }
-
-  // Finds every match in the editor. `reveal` selects the first one from where the search began.
-  search(cx, { reveal = false } = {}) {
-    const f = this.find;
-    if (!f) return;
-    f.matches = []; f.at = -1; f.error = null; f.note = null;
-    if (this.code) {
-      let re = null;
-      try { re = pattern(f); } catch { f.error = "Invalid regular expression"; }
-      if (re) for (const m of this.code.value().matchAll(re)) {
-        if (!m[0]) continue; // An empty match cannot be selected or replaced.
-        f.matches.push({ start: m.index, end: m.index + m[0].length });
-        if (f.matches.length >= MAX_MATCHES) break;
-      }
-      const from = reveal ? f.origin : this.code.selected_range().start;
-      if (f.matches.length) f.at = Math.max(0, f.matches.findIndex(m => m.start >= from));
-      if (reveal && f.at >= 0) this.code.set_selected_range(f.matches[f.at]);
-    }
-    cx?.notify();
-  }
-
-  // The next (1) or previous (-1) match from the editor's selection, wrapping around.
-  go(step, cx) {
-    const f = this.find;
-    if (!f || !this.code || !f.matches.length) return;
-    const r = this.code.selected_range(), n = f.matches.length;
-    let i = step > 0 ? f.matches.findIndex(m => m.start >= r.end && !(m.start === r.start && m.end === r.end)) : f.matches.findLastIndex(m => m.end <= r.start);
-    if (i < 0) i = step > 0 ? 0 : n - 1;
-    f.at = i; f.note = null;
-    this.code.set_selected_range(f.matches[i]);
-    cx.notify();
-  }
-
-  // Replaces the selected match and selects the next one. With no match selected, selects one first.
-  replaceOne(cx) {
-    const f = this.find;
-    if (!f || !this.code || this.readonly || !f.matches.length) return;
-    const r = this.code.selected_range(), hit = f.matches.findIndex(m => m.start === r.start && m.end === r.end);
-    if (hit < 0) { this.go(1, cx); return; }
-    let text = f.repl.value();
-    if (f.regex) {
-      const re = pattern(f, "y");
-      re.lastIndex = r.start;
-      const m = re.exec(this.code.value());
-      if (!m) { this.search(cx); return; }
-      text = expand(m, text);
-    }
-    this.code.replace(text);
-    this.edited(this.tab, cx);
-    f.origin = r.start + text.length;
-    this.search(cx, { reveal: true });
-  }
-
-  // Replaces every match as one edit: a single Undo brings them all back.
-  replaceAll(cx) {
-    const f = this.find;
-    if (!f || !this.code || this.readonly || !f.matches.length) return;
-    const re = pattern(f), repl = f.repl.value(), before = this.code.value();
-    let count = 0;
-    const after = before.replace(re, (...a) => {
-      const groups = typeof a.at(-1) === "object" ? a.pop() : undefined;
-      a.splice(-2);
-      if (!a[0]) return "";
-      count++;
-      return f.regex ? expand(Object.assign(a, { groups }), repl) : repl;
-    });
-    if (after === before) return;
-    this.code.set_selected_range({ start: 0, end: before.length });
-    this.code.replace(after);
-    this.code.set_selected_range({ start: 0, end: 0 });
-    this.edited(this.tab, cx);
-    this.search(null);
-    f.note = `Replaced ${count}`;
-    cx.notify();
-  }
-
-  flip(option, cx) {
-    this.find[option] = !this.find[option];
-    this.search(cx, { reveal: true });
-  }
-
-  findBar(t) {
-    const f = this.find, n = f.matches.length, query = f.query.value();
-    const status = f.error ?? f.note ?? (!query ? "" : n ? `${f.at + 1} of ${n >= MAX_MATCHES ? `${MAX_MATCHES}+` : n}` : "No results");
-    const toggle = (id, label, tip, on, act) => h_flex().id(id).h(20).px(4).flex_none().items_center().rounded(4).border_1().cursor_pointer()
-      .text_size(11).border_color(on ? t.accent : t.background).bg(on ? t.raised : t.background).text_color(on ? t.foreground : t.muted)
-      .tooltip(tip).on_click((_e, cx) => { cx.stop_propagation(); act(cx); }).child(label);
-    const field = (state, id, extra) => h_flex().id(id).flex_1().min_w(0).h(26).pl(6).pr(3).gap(2).items_center().rounded(6).border_1()
-      .border_color(id === "find-query" && f.error ? t.ansi1 : t.input).bg(t.background)
-      .child(Input.new(state).flex_1().min_w(0).text_size(12).text_color(t.foreground))
-      .children(extra);
-    const text = (id, label, look, act) => h_flex().id(id).h(26).px(8).flex_none().items_center().rounded(6).border_1().cursor_pointer().text_size(12)
-      .border_color(t.input).bg(t.raised).text_color(n ? t.foreground : t.dim).hover(s => s.opacity(0.88))
-      .on_click((_e, cx) => { cx.stop_propagation(); act(cx); }).child(label);
-    const replaceKey = window()?.platform === "macos" ? "⌥⌘F" : "Ctrl+H";
-    return v_flex().id("find").flex_none().px(8).py(6).gap(6).border_b(1).border_color(t.border).bg(t.surface)
-      .on_key_down((e, cx) => {
-        if (e.keystroke === "shift-enter") { f.shiftAt = Date.now(); cx.stop_propagation(); this.go(-1, cx); }
-        else if (e.keystroke === "cmd-enter" && f.replace) { cx.stop_propagation(); this.replaceAll(cx); }
-      })
-      .child(h_flex().gap(4).items_center()
-        .when(!this.readonly, el => el.child(h_flex().id("find-more").size(20).flex_none().items_center().justify_center().rounded(4).cursor_pointer().hover(s => s.bg(t.raised))
-          .tooltip(f.replace ? "Hide replace" : `Replace (${replaceKey})`).on_click((_e, cx) => { f.replace = !f.replace; if (f.replace) f.repl.focus(); cx.notify(); })
-          .child(svg(icon(f.replace ? "chevron-down" : "chevron-right")).size(12).text_color(t.dim))))
-        .child(field(f.query, "find-query", [
-          toggle("find-case", "Aa", "Match case", f.case, cx => this.flip("case", cx)),
-          toggle("find-word", "ab", "Whole word", f.word, cx => this.flip("word", cx)),
-          toggle("find-regex", ".*", "Regular expression", f.regex, cx => this.flip("regex", cx)),
-        ]))
-        .child(div().flex_none().min_w(44).text_right().text_size(11).text_color(f.error || (query && !n) ? t.ansi1 : t.dim).child(status))
-        .child(this.button("find-prev", "arrow-up", "Previous match (Shift+Enter)", t, cx => this.go(-1, cx)))
-        .child(this.button("find-next", "arrow-down", "Next match (Enter)", t, cx => this.go(1, cx)))
-        .child(this.button("find-close", "close", "Close (Esc)", t, cx => this.closeFind(cx))))
-      .when(f.replace && !this.readonly, el => el.child(h_flex().gap(4).items_center()
-        .child(div().w(20).flex_none())
-        .child(field(f.repl, "find-repl", []))
-        .child(text("find-replace", "Replace", false, cx => this.replaceOne(cx)))
-        .child(text("find-all", "All", false, cx => this.replaceAll(cx)))));
-  }
-
-  dirty(tab = this.tab) { return Boolean(tab && tab.original !== null && store().drafts.has(draftKey(tab.on, this.full(tab.path)))); }
-
-  save(cx, { tab = this.tab, force = false, then } = {}) {
-    if (!tab?.code || tab.readonly || tab.saving || !this.dirty(tab)) { if (tab && !this.dirty(tab)) then?.(cx); return; }
-    const path = tab.path, on = tab.on, target = this.full(path), id = draftKey(on, target);
-    const text = this.text(tab), context = this.context;
-    tab.saving = true;
-    if (this.ask?.kind === "stale" || this.ask?.kind === "unsaved") this.closeAsk();
-    cx.spawn(async cx => {
-      try {
-        // Overwrite: compare against what is there now, so only this one save ignores the change.
-        const expected = force ? await readTextFile(target, { on }) : tab.original;
-        await writeText(target, text, expected, on);
-        const drafts = store().drafts;
-        if (drafts.get(id)?.text === text) drafts.delete(id);
-        else if (drafts.has(id)) drafts.get(id).original = text;
-        tab.original = text;
-        if (this.context === context) { context.catchUp = true; this.refresh(cx); }
-        then?.(cx);
-      } catch (e) {
-        const message = String(e?.message ?? e).slice(0, 300);
-        if (this.tab !== tab) notify({ title: `Cannot save ${base(path)}`, body: message, level: "error" });
-        else if (message.includes(STALE)) this.ask = { kind: "stale", text: `"${base(path)}" ${STALE} since you opened it. Keep your version or the one on disk?` };
-        else this.ask = { kind: "save-error", text: `Cannot save "${base(path)}"`, error: message };
-      } finally { tab.saving = false; cx.notify(); }
-    });
-    cx.notify();
-  }
-
-  // Drops the edits and shows the file as it is on disk.
-  revert(cx) {
-    const tab = this.tab;
-    if (!tab) return;
-    store().drafts.delete(draftKey(tab.on, this.full(tab.path)));
-    this.closeAsk();
-    this.release(tab);
-    this.load(tab, cx);
-    cx.notify();
-  }
-
-  // Back to the tree; the tabs stay open.
-  back(cx) {
-    this.closeAsk();
-    this.show(null);
-    cx.notify();
-  }
-
-  tabBar(t) {
-    // Two open files with the same name also show their folder.
-    const names = this.tabs.map(tab => base(tab.path));
-    return h_flex().id("tabs").h(32).flex_none().px(4).gap(2).items_end().overflow_x_scroll().border_b(1).border_color(t.border).bg(t.surface)
-      .children(this.tabs.map((tab, i) => {
-        const shown = tab === this.tab, dirty = this.dirty(tab), hovered = this.hoverTab === tab;
-        const parts = tab.path.split(/[\\/]/), name = names[i];
-        const label = names.filter(n => n === name).length > 1 ? `${name} · ${parts.length > 1 ? parts.at(-2) : base(this.root ?? "") || "/"}` : name;
-        const id = `tab-${i}-${tab.on ?? ""}-${tab.path}`;
-        return h_flex().id(id).h(28).flex_none().max_w(200).pl(10).pr(4).gap(4).items_center().rounded_t(6).cursor_pointer().text_size(12)
-          .bg(shown ? t.background : t.surface).text_color(shown ? t.foreground : t.muted)
-          .when(shown, el => el.border_1().border_b(0).border_color(t.border))
-          .hover(s => s.text_color(t.foreground))
-          .tooltip(`${this.full(tab.path)}${tab.preview ? " · preview: edit or double-click to keep it open" : ""}`)
-          .on_click((e, cx) => { if (e.click_count >= 2) tab.preview = false; this.closeAsk(); this.activate(tab, cx); cx.notify(); })
-          .on_mouse_down("middle", (_e, cx) => { cx.stop_propagation(); this.closeTab(tab, cx); })
-          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.askActions(tab.path, false, cx, { tab: true }); })
-          .on_hover((over, cx) => { if (over) this.hoverTab = tab; else if (this.hoverTab === tab) this.hoverTab = null; cx.notify(); })
-          .child(div().min_w(0).truncate().when(tab.preview, el => el.italic()).child(label))
-          // ● for unsaved edits, ✕ under the pointer, as in VS Code.
-          .child(dirty && !hovered
-            ? h_flex().size(18).flex_none().items_center().justify_center().text_size(10).text_color(t.accent).child("●")
-            : h_flex().id(`${id}-x`).size(18).flex_none().items_center().justify_center().rounded(4).hover(s => s.bg(t.raised))
-              .opacity(shown || hovered ? 1 : 0).tooltip(dirty ? "Close (unsaved changes)" : "Close")
-              .on_click((_e, cx) => { cx.stop_propagation(); this.closeTab(tab, cx); })
-              .child(svg(icon("close")).size(11).text_color(t.muted)));
-      }));
-  }
-
-  rows(prefix, depth, out, t) {
-    if (out.length >= TOTAL || depth > 40) return out;
-    for (const entry of this.entries.get(prefix) ?? []) {
-      if (out.length >= TOTAL) break;
-      const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[`${this.root}/${path}`];
-      const hovered = this.hover === path && this.canTransfer();
-      out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(hovered ? 4 : 8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
-        .on_click((e, cx) => entry.dir ? this.toggle(path, cx) : (this.show(path, cx, { pin: e.click_count >= 2 }), cx.notify()))
-        .on_hover((over, cx) => { if (over) this.hover = path; else if (this.hover === path) this.hover = null; cx.notify(); })
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.askActions(path, entry.dir, cx); })
-        // Dropped on a folder: into it. Dropped on a file: beside it.
-        .on_drop((e, cx) => { cx.stop_propagation(); this.dropped = Date.now(); this.upload(e.paths, entry.dir ? path : prefix, cx); })
-        .child(entry.dir ? svg(`mods/${MOD}/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
-        .child(svg(`mods/${MOD}/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
-        .child(div().flex_1().min_w(0).truncate().child(entry.name))
-        .when(!entry.dir && store().drafts.has(draftKey(this.on, `${this.root}/${path}`)), el => el.child(div().id(`draft-${path}`).text_size(10).text_color(t.accent).tooltip("Unsaved changes").child("●")))
-        .when(Boolean(mark), el => el.child(div().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark)))
-        .when(hovered && entry.dir, el => el.child(this.button(`up-${path}`, "upload", `Upload into ${entry.name}`, t, cx => this.askUpload(path, cx))))
-        .when(hovered, el => el.child(this.button(`down-${path}`, "download", `Download ${entry.name}`, t, cx => this.download(path, cx)))
-          .child(this.button(`more-${path}`, "more", "Copy path, add to chat, rename…", t, cx => this.askActions(path, entry.dir, cx)))));
-      if (entry.dir && open) this.rows(path, depth + 1, out, t);
-    }
-    return out;
-  }
-
-  askUpload(folder, cx) {
-    const name = folder ? base(folder) : base(this.root ?? "") || "/";
-    this.closeAsk();
-    this.ask = { kind: "upload", folder, text: `Upload into ${name}` };
-    cx.notify();
-  }
+  // ---- drawing ------------------------------------------------------------
 
   // An icon-only control. Its click never reaches the row under it.
   button(id, name, tip, t, act) {
     return h_flex().id(id).size(22).flex_none().items_center().justify_center().rounded(5).cursor_pointer().hover(s => s.bg(t.raised))
-      .tooltip(tip).on_click((_e, cx) => { cx.stop_propagation(); act(cx); })
+      .tooltip(tip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); act(cx); })
       .child(svg(icon(name)).size(13).text_color(t.muted));
   }
 
-  // The question above the transfers: what to upload, whether to replace or
-  // delete, what to do with a row, or a name to type.
+  // The question above the transfers: replace what is already there?
   askBar(t) {
-    const ask = this.ask, busy = Boolean(ask.busy);
-    const choice = (id, label, look, act) => h_flex().id(id).h(26).px(10).flex_none().items_center().rounded(6).border_1().cursor_pointer().text_size(12)
-      .border_color(look === "danger" ? t.ansi1 : look ? t.solid : t.input).bg(look === "danger" ? t.ansi1 : look ? t.solid : t.raised)
-      .text_color(look === "danger" ? t.background : look ? t.solid_foreground : t.foreground)
-      .hover(s => s.opacity(0.88)).on_click((_e, cx) => { if (!busy) act(cx); }).child(label);
-    let buttons = h_flex().flex_wrap().gap(6).justify_end().child(choice("ask-cancel", "Cancel", false, cx => { this.closeAsk(); cx.notify(); }));
-    if (ask.kind === "upload") buttons = buttons
-      .child(choice("ask-folder", "Folder…", false, cx => this.pick("folder", ask.folder, cx)))
-      .child(choice("ask-files", "Files…", true, cx => this.pick("files", ask.folder, cx)));
-    else if (ask.kind === "replace") buttons = buttons.child(choice("ask-replace", "Replace", true, cx => { this.closeAsk(); this.start(ask.job, cx); }));
-    else if (ask.kind === "actions") buttons = buttons
-      .child(choice("ask-copy-rel", "Copy relative path", false, cx => this.copyPath(this.relative(ask.path), cx)))
-      .child(choice("ask-copy-full", "Copy path", false, cx => this.copyPath(this.full(ask.path), cx)))
-      .child(choice("ask-chat", "Add to chat", true, cx => this.addToChat(ask.path, cx)))
-      .when(this.canTransfer() && !ask.tab && ask.dir, el => el.child(choice("ask-mkdir", "New folder", false, cx => this.askName({ kind: "mkdir", path: ask.path, text: `New folder in ${ask.name}` }, "", cx))))
-      .when(this.canTransfer() && !ask.tab, el => el
-        .child(choice("ask-rename", "Rename", false, cx => this.askName({ kind: "rename", path: ask.path, dir: ask.dir, text: `Rename ${ask.name}` }, ask.name, cx)))
-        .child(choice("ask-delete", "Delete", false, cx => this.askDelete(ask.path, ask.dir, cx))));
-    else if (ask.kind === "unsaved") buttons = buttons
-      .child(choice("ask-discard", "Discard", false, cx => { store().drafts.delete(draftKey(ask.tab.on, this.full(ask.tab.path))); this.closeAsk(); this.dropTab(ask.tab, cx); cx.notify(); }))
-      .child(choice("ask-save-leave", "Save", true, cx => this.save(cx, { tab: ask.tab, then: cx => { this.dropTab(ask.tab, cx); cx.notify(); } })));
-    else if (ask.kind === "stale") buttons = buttons
-      .child(choice("ask-reload", "Use the disk's", false, cx => this.revert(cx)))
-      .child(choice("ask-overwrite", "Keep mine", true, cx => this.save(cx, { force: true })));
-    else if (ask.kind === "save-error") buttons = buttons.child(choice("ask-retry", "Try again", true, cx => { this.closeAsk(); this.save(cx); }));
-    else if (ask.kind === "delete") buttons = buttons.child(choice("ask-delete-yes", busy ? "Deleting…" : "Delete", "danger", cx => this.act(ask, DELETE, [ask.target], () => this.moved(ask.path, null), cx)));
-    else buttons = buttons.child(choice("ask-save", busy ? "Working…" : ask.kind === "mkdir" ? "Create" : "Rename", true, cx => this.submitName(cx)));
+    const ask = this.ask;
+    const choice = (id, label, solid, act) => h_flex().id(id).h(26).px(10).flex_none().items_center().rounded(6).border_1().cursor_pointer().text_size(12)
+      .border_color(solid ? t.solid : t.input).bg(solid ? t.solid : t.raised).text_color(solid ? t.solid_foreground : t.foreground)
+      .hover(s => s.opacity(0.88)).on_click((_e, cx) => act(cx)).child(label);
     return v_flex().id("ask").flex_none().p(10).gap(8).border_t(1).border_color(t.border).bg(t.surface)
-      .on_key_down((e, cx) => { if (e.key === "escape") { this.closeAsk(); cx.stop_propagation(); cx.notify(); } })
       .child(div().text_size(12).child(ask.text))
-      .when(Boolean(this.input) && (ask.kind === "mkdir" || ask.kind === "rename"), el => el.child(
-        Input.new(this.input).h(30).px(8).rounded(6).border_1().border_color(t.accent).bg(t.background).text_size(12).text_color(t.foreground)))
-      .when(Boolean(ask.error), el => el.child(div().text_size(11).text_color(t.ansi1).child(ask.error)))
-      .child(buttons);
+      .child(h_flex().flex_wrap().gap(6).justify_end()
+        .child(choice("ask-cancel", "Cancel", false, cx => { this.ask = null; cx.notify(); }))
+        .child(choice("ask-replace", "Replace", true, cx => { this.ask = null; this.start(ask.job, cx); })));
   }
 
   jobRow(job, t) {
@@ -1123,59 +1395,91 @@ export default class FileTransfer extends View {
       .when(job.state === "failed" && Boolean(job.message), el => el.child(div().text_size(11).text_color(t.muted).child(job.message)));
   }
 
+  header(t) {
+    const can = this.canTransfer() && Boolean(this.root);
+    const editing = this.editing, open = this.editor.docs.filter(d => !d.of).length;
+    const file = editing ? this.editor.current() : null;
+    const active = this.activeFile();
+    const where = file ? (this.relative(file.path, file.on) ?? file.path) : this.root?.split(/[\\/]/).pop() ?? "";
+    return h_flex().id("files-head").h(42).flex_none().pl(editing ? 8 : 14).pr(10).gap(6).items_center().border_b(1).border_color(t.border)
+      .when(!editing, el => el.on_mouse_down("right", () => this.menu()))
+      .when(editing, el => el.child(h_flex().id("files-back").h(26).px(6).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
+        .hover(s => s.bg(t.hover)).tooltip("Back to the files (the open files stay open)").on_click((_e, cx) => this.showTree(cx))
+        .child(svg(icon("chevron-left")).size(14).text_color(t.muted))
+        .child(div().font_semibold().child("Files"))))
+      .when(!editing, el => el.child(div().font_semibold().child("Files")))
+      .child(div().id("files-where").flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim)
+        .when(Boolean(file), el => el.tooltip(file.path)).child(where))
+      .when(!editing && Boolean(active), el => el.child(this.button("files-reveal", "reveal", "Show the editor's file in the tree", t,
+        cx => { const s = this.editor.current(); if (s) this.reveal(s.path, s.on, cx); })))
+      .when(!editing && open > 0, el => el.child(h_flex().id("files-open").h(24).px(7).gap(5).flex_none().items_center().rounded(6).cursor_pointer()
+        .hover(s => s.bg(t.hover)).tooltip("Back to the open files").on_click((_e, cx) => this.showEditor(cx))
+        .child(svg(icon("file")).size(13).text_color(t.muted))
+        .child(div().text_size(12).text_color(t.muted).child(String(open)))))
+      .when(can, el => el.child(h_flex().flex_none().gap(2)
+        .when(!editing, el => el
+          .child(this.button("head-mkdir", "folder-plus", "New folder", t, () => openOverlay({ mod: MOD, kind: "dialog", width: 440, height: 214, props: { naming: { root: this.root, on: this.on, into: "", make: "folder" } } })))
+          .child(this.button("head-up", "upload", "Upload into this folder", t, cx => this.pick("files", "", cx))))
+        .child(this.button("head-down", "download", file ? `Download ${base(file.path)}` : "Download this folder", t,
+          cx => file ? this.download([file.path], file.on, cx) : this.download([this.root.replace(/\/+$/, "") || "/"], this.on, cx)))));
+  }
+
+  treeView(t) {
+    this.tree = [];
+    const shown = this.shown(this.activeFile());
+    const highlight = this.handle.is_focused() ? this.cursor ?? shown ?? this.entries.get("")?.[0]?.name : shown;
+    // What a drag from a row of several selected hands a terminal: all of their paths.
+    const dragAll = this.root && this.selection.size > 1 ? outermost([...this.selection]).map(p => ops.under(this.root, p)) : null;
+    const list = this.rows("", 0, [], t, { dark: settings().dark !== false, parent: this.root?.split("/").pop(), ignored: this.inIgnored, git: this.git, highlight, dragAll });
+    // What is no longer drawn (moved, deleted, gone in a refresh, in a folder folded) is no
+    // longer selected.
+    this.selection = prune(this.selection, this.tree);
+    return v_flex().id("files-tree").track_scroll(this.scroll).flex_1().min_h(0).overflow_y_scrollbar().p(5).border_1().border_color(this.over?.dir === "" ? t.accent : CLEAR)
+      // A release here that no row took (the padding) ends the drag at once.
+      .on_mouse_up("left", (_e, cx) => this.still(cx))
+      // From the desktop, anywhere a row didn't take it: the top folder.
+      .on_drop((e, cx) => this.dropped(e.paths, "", cx))
+      .children(list)
+      .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
+      .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))
+      .child(this.tail());
+  }
+
   render(cx) {
+    if (this.other) return this.other.render(cx);
     if (key() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
+    keys.watch(cx);
     this.openLinked(cx);
+    if (this.want && Date.now() >= this.want.until) this.want = null;
+    // A menu or a dialog left something to do. Taken in a task: only one copy gets it.
+    // Waits one step first, in its own scope and outside the draw: act() notifies.
+    if (ops.waiting()) cx.spawn(async cx => { await cx.sleep(0); const r = ops.take(); if (r) this.act(r, cx); });
     const t = theme();
-    // A file outside the tree shows the end of its path: the start is the least telling part.
-    const shownFile = this.file && isAbs(this.file) ? `…/${this.file.split(/[\\/]/).slice(-2).join("/")}` : this.file;
-    const font = this.code ? settings() : null;
-    const jobs = store().jobs, can = this.canTransfer() && Boolean(this.root);
-    const dirty = this.dirty(), editing = Boolean(this.code) && !this.readonly;
-    const saveKey = window()?.platform === "macos" ? "⌘S" : "Ctrl+S";
-    return v_flex().id("file-transfer").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
+    const jobs = store().jobs;
+    const body = this.editing && this.editor.docs.length ? this.editor.render(cx) : (this.editing = false, this.treeView(t));
+    if (!this.editing && this.scrollTo) {
+      const index = this.tree.indexOf(this.scrollTo);
+      if (index >= 0) { this.scroll.scroll_to_item(index); this.scrollTo = null; }
+      else if (!this.loading) this.scrollTo = null;
+    }
+    if (!this.editing && !this.scrollTo && !this.tree.includes(this.cursor)) {
+      const shown = this.shown(this.activeFile());
+      this.cursor = this.tree.includes(shown) ? shown : this.tree[0] ?? null;
+    }
+    return v_flex().id("file-transfer").track_focus(this.handle).on_key_down((e, cx) => { if (!this.editing) this.treeKey(e, cx); })
+      .size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
       .on_size_change((size, cx) => { const width = size.width / (Number(settings().zoom) || 1); if (width !== this.width) { this.width = width; cx.notify(); } })
-      // "cmd" is the platform key everywhere: Cmd+S on macOS, Ctrl+S elsewhere.
-      // Find and replace use VS Code's keys: Cmd+F; Cmd+Alt+F on macOS, Ctrl+H elsewhere; Cmd+G or F3 for the next match.
-      .on_key_down((e, cx) => {
-        if (!this.file) return;
-        const k = e.keystroke, mac = window()?.platform === "macos";
-        const act = k === "cmd-s" ? () => this.save(cx)
-          : k === "cmd-f" ? () => this.openFind(false, cx)
-          : k === (mac ? "cmd-alt-f" : "cmd-h") ? () => this.openFind(true, cx)
-          : !this.find ? null
-          : k === "cmd-g" || k === "f3" ? () => this.go(1, cx)
-          : k === "cmd-shift-g" || k === "shift-f3" ? () => this.go(-1, cx)
-          : k === "escape" ? () => this.closeFind(cx) : null;
-        if (act) { cx.stop_propagation(); act(); }
-      })
-      .child(h_flex().h(42).flex_none().pl(14).pr(10).gap(8).items_center().border_b(1).border_color(t.border)
-        .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => this.back(cx)).child("←")))
-        .child(div().font_semibold().child("Files"))
-        .child(div().id("files-where").flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim)
-          .when(Boolean(this.file), el => el.tooltip(this.full(this.file) ?? ""))
-          .child(shownFile ?? this.root?.split(/[\\/]/).pop() ?? ""))
-        .when(dirty, el => el.child(div().id("files-dirty").flex_none().text_size(10).text_color(t.accent).tooltip("Unsaved changes").child("●")))
-        .when(editing && (dirty || this.saving), el => el.child(this.saving
-          ? div().flex_none().w(22).text_color(t.dim).frames(SPIN, 90)
-          : this.button("head-save", "save", `Save (${saveKey})`, t, cx => this.save(cx))))
-        .when(can, el => el.child(h_flex().flex_none().gap(2)
-          .when(!this.file, el => el
-            .child(this.button("head-mkdir", "folder-plus", "New folder", t, cx => this.askName({ kind: "mkdir", path: "", text: `New folder in ${base(this.root) || "/"}` }, "", cx)))
-            .child(this.button("head-up", "upload", "Upload into this folder", t, cx => this.askUpload("", cx))))
-          .child(this.button("head-down", "download", this.file ? `Download ${base(this.file)}` : "Download this folder", t, cx => this.download(this.file ?? "", cx))))))
-      .when(this.tabs.length > 0, el => el.child(this.tabBar(t)))
-      .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
-        // Dropped beside the rows: into the folder shown. A row's own drop comes first.
-        .on_drop((e, cx) => { if (Date.now() - (this.dropped ?? 0) > 200) this.upload(e.paths, "", cx); })
-        .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
-        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
-      .when(Boolean(this.file && this.code && this.find), el => el.child(this.findBar(t)))
-      .when(Boolean(this.file), el => el.child(this.code
-        ? Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0)
-        : div().flex_1().min_h(0).p(12).text_color(t.dim).child(this.fileError || "Loading file…")))
-      .when(Boolean(this.code && this.readonly), el => el.child(div().flex_none().px(12).py(5).border_t(1).border_color(t.border).text_size(11).text_color(t.dim).child(this.readonly)))
+      // Only while an entry is pressed: every move in the window is a call into the script.
+      .when(Boolean(this.drag), el => el
+        .on_window_mouse_move((e, cx) => this.follow(e, cx))
+        .on_window_mouse_up("left", (_e, cx) => this.ended(cx)))
+      // A release is not always seen (outside the window), and a drag left behind would turn a
+      // later release into a drop. So every press that is not the one that began the drag ends it.
+      .on_mouse_down("left", (e, cx) => this.panelPress(e, cx))
+      .on_mouse_down_out((_e, cx) => this.still(cx))
+      .child(this.header(t))
+      .child(div().flex_1().min_h(0).flex().flex_col().child(body))
       .when(Boolean(this.ask), el => el.child(this.askBar(t)))
       .when(jobs.length > 0, el => el.child(v_flex().id("transfers").flex_none().py(4).border_t(1).border_color(t.border)
         .children(jobs.slice(0, SHOWN).map(job => this.jobRow(job, t)))

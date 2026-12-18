@@ -10,3 +10,32 @@ Icons are from Lucide (https://lucide.dev), distributed under the ISC License.
 Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part
 of Feather (MIT). All other copyright (c) for Lucide are held by Lucide
 Contributors 2022.
+
+This product also includes software derived from Herdr Power Tools
+(https://github.com/stefanoginella/herdr-powertools, commit 7621c31),
+Copyright 2026 Stefano Ginella, distributed under the Apache License,
+Version 2.0:
+
+- mods/file-transfer/main.js takes its file tree (file type icons, faded
+  ignored entries, change marks on folders, keyboard navigation, selecting
+  several rows, drag to move, undo) from the `file-explorer` mod.
+- mods/file-transfer/menu.js, naming.js, confirm.js, ops.js, selection.js,
+  icons.js, external-apps.js and app-config.js are modified copies of the
+  `file-explorer` mod's files; menu.js adds upload, download and Add to Chat.
+- mods/file-transfer/editor.js is a modified copy of the `file-editor` mod's
+  main.js, made into a part of this panel; keys.js is adapted from its
+  fieldkeys.js. edit.js, diff.js, remote.js, preview.js, documents.js,
+  markdown-media.js, markdown-images.mjs, media-zoom.mjs, document-preview.py
+  and html-preview.py are copies of its files with this mod's paths.
+- mods/file-transfer/sh.js and shortcut.js are unmodified copies.
+- tests/mod-view.mjs, tests/documents.test.mjs, tests/markdown-images.test.mjs
+  and tests/markdown-highlights.test.mjs are modified copies of its tests.
+- The clipboard, copy, file-plus, open, reveal, trash, chevron-left, clock,
+  files, git-compare, layers, pin, search, settings and square-pen icons are
+  Lucide icons copied from it and from Herdr's `workspace-chrome` mod.
+
+This product also includes the icons of Material Icon Theme
+(https://github.com/material-extensions/vscode-material-icon-theme, version
+5.40.0), distributed under the MIT License: mods/file-transfer/icons/*.svg are
+unmodified copies of its icons, and mods/file-transfer/icons/map.js is
+generated from its manifest. Its license is in mods/file-transfer/icons/LICENSE.

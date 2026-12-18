@@ -1,12 +1,15 @@
 # File Transfer
 
-Herdr's Files panel with upload and download. The person browses the folder of
-the terminal they are in, on this computer or on another machine, and moves
-files between their computer and that folder: buttons in the header and on
-each row, drag and drop onto the tree, and a strip at the bottom that shows
-each transfer's progress. Rows can also be renamed and deleted and folders
-made, and text files edited (with find and replace) and saved in place, here or on the machine. A Ctrl-click on a path in a terminal opens that file in the panel; on a
-URL, the browser.
+Herdr's Files panel with upload and download, file management and an editor.
+The person browses the folder of the terminal they are in, on this computer or
+on another machine, and moves files between their computer and that folder:
+buttons in the header and on each row, the row's menu, drag and drop onto the
+tree, and a strip at the bottom that shows each transfer's progress. The tree
+also makes, moves, renames, duplicates and deletes files, with undo. A click on
+a file opens it in an editor drawn in the tree's place: tabs, two sides, find
+and replace, Markdown tools, previews of Markdown, pictures, PDF, Office files,
+CSV, SVG and HTML, and unsaved text kept across restarts. A Ctrl-click on a
+path in a terminal opens that file in the panel; on a URL, the browser.
 
 ![File Transfer](preview.png)
 
@@ -15,65 +18,47 @@ URL, the browser.
 A card that fills its block: `background` fill, 1px `border`, 10px corners,
 13px text. Top to bottom:
 
-- **Header**, 42px, 1px `border` below. Left: "Files" in semibold. Then the
-  shown folder's name, 12px `dim`, right-aligned, truncated. Right: three 22px
-  icon buttons, new folder, upload, download, 13px icons in `muted`, `raised` fill on
-  hover, each with a tooltip. While a file is previewed the header starts with
-  a "←" back control, shows the file's path instead of the folder's name, and
-  keeps only the download button. With unsaved changes a ● (10px, `accent`,
-  tooltip "Unsaved changes") follows the path, then a save button ("Save
-  (⌘S)" on macOS, "Save (Ctrl+S)" elsewhere), a braille spinner in its place
-  while saving. A previewed file outside the shown folder
-  shows "…/" and the last two parts of its path, with the whole path as a
-  tooltip.
-- **Tabs**, under the header while any file is open: 32px, `surface` fill, 1px
-  `border` below, 4px side padding, scrolling sideways. A tab is 28px high,
-  at most 200px wide, 6px top corners, 12px text, the file's name truncated
-  (`name · folder` when two open files share a name), italic for a preview
-  tab. The shown tab has `background` fill, `foreground` text and a 1px
-  `border` frame open at the bottom; the others `muted` text, `foreground`
-  under the pointer. At its right an 18px close control: ✕ (11px, `muted`,
-  `raised` under the pointer), visible on the shown tab and under the
-  pointer; ● in `accent` instead while the file has unsaved changes and the
-  pointer is elsewhere. Tooltip: the whole path.
-- **Tree**, fills the rest and scrolls. Rows are 28px, 7px corners, `hover`
-  fill under the pointer, indented 18px per level. A folder row has a chevron
-  (12px, `dim`) and a folder icon (14px, `muted`); a file row has a file icon.
-  A git mark sits at the right of a changed row: `A` in `ansi2`, `D` and `U`
-  in `ansi1`, `M` in `blocked`. The row under the pointer also shows its
-  action buttons at the far right: upload (folders only), download and "⋯".
-  A file with unsaved changes has a ● in `accent` after its name.
-- **Editor**, in place of the tree when a file is open: a code editor with
-  line numbers and syntax colors from the theme. A file that cannot be saved
-  safely is read-only, with one 11px `dim` line under it, 1px `border` above:
-  "Read-only · too large to edit here" or "Read-only · not valid UTF-8".
-- **Find bar**, between the header and the editor while open: `surface`
-  fill, 1px `border` below, 6px by 8px padding, two rows 6px apart. First
-  row: a 20px chevron (`dim`, right when replace is hidden, down when shown;
-  absent for read-only files), the search field (26px, 6px corners, 1px
-  `input` border, `ansi1` for an invalid pattern, `background` fill) holding
-  three 20px toggles at its right, "Aa", "ab" and ".*" in 11px (`accent`
-  border and `raised` fill when on, `muted` text when off), then the count in
-  11px (`dim`, `ansi1` for "No results" or an error), then the up and down
-  arrows and ✕ as 22px icon buttons. Replace row: a 20px gap, the replace
-  field, and 26px "Replace" and "All" buttons.
-- **Question bar**, only while there is something to decide. 1px `border`
-  above, `surface` fill, 10px padding: one line of 12px text, then
-  right-aligned 26px buttons. "Upload into <folder>" has Cancel, Folder… and
-  Files… (Files… is the primary button: `solid` fill, `solid_foreground`
-  text). "<name> is already in <folder>. Replace?" has Cancel and Replace. A row's
-  menu shows the row's name with Cancel, Copy relative path, Copy path, a
-  primary Add to chat, then New folder (folders only), Rename and Delete; the
-  buttons wrap onto a second line in a narrow panel. A tab's menu has only
-  Cancel and the three path buttons. "Save your changes to "<name>"?" has Cancel,
-  Discard and Save. ""<name>" changed on disk since you opened it. Keep your
-  version or the one on disk?" has Cancel, Use the disk's and Keep mine.
-  "Cannot save "<name>"" shows the error and has Cancel and Try again.
-  "Rename <name>" and "New folder in <folder>"
-  add a 30px text input (`background` fill, 1px `accent` border) above Cancel
-  and a primary Rename or Create; an error shows under the input in 11px
-  `ansi1`. "Delete "<name>" and everything in it? This cannot be undone." has
-  Cancel and a Delete button with `ansi1` fill and `background` text.
+- **Header**, 42px, 1px `border` below. With the tree: "Files" in semibold,
+  the shown folder's name (12px `dim`, right-aligned, truncated), a reveal
+  button while the editor shows a file of this folder, a file icon with the
+  number of open files (back to the editor) while any is open, then 22px icon
+  buttons: new folder, upload, download (13px icons in `muted`, `raised` fill
+  on hover, tooltips). With the editor: a "‹ Files" control first (back to the
+  tree), the shown file's path from the shown folder (or whole, outside it,
+  with the whole path as a tooltip), and only the download button.
+- **Tree**, fills the rest and scrolls, 5px padding. Rows are 28px, 7px
+  corners, indented 18px per level: a chevron for folders (12px, `dim`), the
+  file type's icon (16px, Material Icon Theme: by name, by extension, by
+  parent folder, open or closed for folders, light variants on a light
+  theme), the name. What the repository ignores is faded: name in `dim`, icon
+  at 45%. A changed file has its git mark at the right (`A` in `ansi2`, `D`
+  and `U` in `ansi1`, `M` in `blocked`); a folder with changes inside, a 7px
+  dot in that color. A nested repository that the outer one ignores shows a
+  git icon. A file with unsaved text has a ● in `accent`. The row under the
+  pointer shows upload (folders), download and "⋯" buttons at its right. The
+  editor's file (or the closed folder it is in) has `selected` fill; rows
+  selected with modifiers `selection` fill; the keyboard's row `selected`
+  fill while the tree has the keyboard; a drop target `selected` fill and
+  its contents `hover`. Rows being dragged are at 50%. Under the list, room
+  to drop into the shown folder and to right-click for its menu.
+- **Editor**, in the tree's place while a file is open (editor.js). Each side:
+  a strip of tabs (the file's Material icon, its name, italic in Geist Mono's
+  italic for a preview tab, a pin for a pinned one, ● for unsaved; the shown
+  tab `background` fill), then the side's buttons (Wrap, Preview or Edit, ±N
+  changes, Find), the find bar while open, the text (Herdr's `Editor`, line
+  numbers, syntax colors) with a 6px strip of change marks at its right, or
+  the preview, and a 24px status strip (size, lines, chars, line endings,
+  pages, dimensions, rows × cols, Unsaved or Read-only, SSH). Two sides stand
+  left and right or one above the other, with a 1px line between them; the
+  side without the keyboard is veiled slightly.
+- **Popups and dialogs**, drawn like Herdr's own: the row's menu (236px, 31px
+  rows with a 14px icon, section headings in 11px `dim`, lines between
+  groups), the tab's menu (216px, 28px rows), the name dialog (440×214: a
+  title, the field, Cancel and Save), and the delete question (440×196, a red
+  "Delete Permanently" button).
+- **Question bar**, only to ask whether to replace what a transfer would
+  overwrite: 1px `border` above, `surface` fill, 10px padding, one line of
+  12px text, then Cancel and a primary Replace (`solid` fill).
 - **Transfers strip**, only while there are transfers. 1px `border` above. One
   line per transfer, newest first, at most four: an upload or download arrow
   (13px), the item's name (or "3 items"), a status at the right in 11px `dim`,
@@ -83,89 +68,106 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
 
 ## How it behaves
 
-- The panel follows the focused pane: its folder and its machine. Opened as a
-  pane itself, it keeps showing the folder of the terminal that was focused
-  before it. Agent statuses are not shown; this mod does not look at agents.
-- Clicking a folder row opens or closes it. Clicking a file row opens it in
-  the editor.
-- Typing in the editor keeps the text as a draft, shared by every copy of the
-  panel and kept across a reload of the mod, keyed by machine and absolute
-  path; back at the original text, the draft goes. Opening the file again
-  shows the draft. Cmd-S (Ctrl-S on Linux and Windows) or the save button
-  writes it. Indentation (tabs, 2 or 4 spaces) is guessed from the file, and a
-  file with CRLF line endings is saved with CRLF.
-- A save first checks that the file is still the text it was opened with. If
-  not, the question bar asks: Keep mine saves over it, Use the disk's drops
-  the draft and opens the file again. After a save the tree reloads.
-- Clicking a file row opens it in a preview tab, which the next click on
-  another file replaces (a preview tab with unsaved changes is not
-  replaced). A double click on the row or the tab, or typing, keeps it. A new
-  tab goes right after the shown one. More than 20: the oldest without
-  unsaved changes closes.
-- Each tab keeps its own `EditorState`, so its cursor, scroll and undo
-  survive switching. Showing a tab without unsaved changes reads the file
-  again and takes the disk's text if it changed.
-- "←" shows the tree, with the tabs kept and none selected.
-- ✕ or a middle click closes a tab and shows its right-hand neighbour, else
-  its left, else the tree. With unsaved changes it shows that tab and asks
-  Save, Discard or Cancel; Save closes it once it has saved.
-- Rename moves a tab (and its draft) with its file; delete closes it.
-- Leaving a folder keeps its tabs for coming back, but frees their editors;
-  drafts keep the edits and the editors are made again when shown.
-- Cmd-F opens the find bar and focuses the search, filled with the editor's
-  selection when it is on one line, and selects the first match after where
-  the cursor was. Cmd-Alt-F on macOS, Ctrl-H elsewhere, also opens the replace
-  row. Typing searches as you go. Enter and Shift-Enter, Cmd-G and
-  Cmd-Shift-G, F3 and Shift-F3, or the arrows, select the next or previous
-  match, wrapping around. Esc closes the bar and gives the editor the
-  keyboard.
-- Matches are counted up to 10,000; the current one is the editor's
-  selection. Case-insensitive unless "Aa"; "ab" wraps the search in `\b`; ".*"
-  takes it as a JavaScript regular expression with the `m` flag. Empty
-  matches are skipped.
-- Replace replaces the selected match (with no match selected, it selects
-  the next one) and selects the next. Enter in the replace field does the
-  same. All, or Cmd-Enter in the bar, replaces every match as one edit;
-  the count then reads "Replaced 12". With ".*" the replacement expands `$1`,
-  `$<name>`, `$&`, `$$`, `\n`, `\t` and `\\`; otherwise it is literal.
-  Replacing marks the file unsaved like typing does.
-- The find bar stays open across files and searches each one as it opens.
-- Header upload, or a folder row's upload: the question bar asks Files… or
-  Folder…, then the system picker opens (several files, or one folder).
-- Dropping files or folders from the desktop onto a folder row uploads into
-  it; onto a file row, beside it; onto the empty part of the tree, into the
-  shown folder.
-- Row download, header download (the whole shown folder, or the previewed
-  file): the system folder picker opens with the button "Download here".
-- "⋯" on a row, or a right-click on it, opens the row's menu in the question
-  bar. Rename opens the input with the name filled in and selected up to its
-  extension. The header's new-folder button asks for a name in the shown
-  folder; New folder in a folder's menu, inside that folder, which is then
-  opened. Enter confirms, Esc cancels and the keyboard goes back to the
-  terminal. A taken name is refused with "That name is already taken" and the
-  input stays. Delete removes the item for good after its second click.
-  Afterwards the tree reloads; open folders under a renamed folder stay open.
-  A change of shown folder closes the question bar.
-- A right-click on a tab opens the same menu with only the path buttons.
-  Copy relative path copies the path from the shown folder (`.` for the
-  folder itself; a file outside it stays whole); Copy path copies the full
-  path on the folder's machine. Either posts a short "Copied" notification.
-- Add to chat finds the agent to type into: of the agents in the shown tab,
+- The panel follows the focused pane: its folder and its machine. While a mod
+  pane has the focus (this one, opened as a pane), it keeps the folder of the
+  terminal that had it before, in that tab.
+- The tree loads a folder's entries when it opens (500 at most a folder, 5,000
+  in all), and watches the shown folder here; a machine's folder is polled.
+  One `git status --porcelain=v1 -z --ignored=matching` scan per repository at
+  a time, shared by every copy of the panel, gives the marks, the folder dots
+  and what is ignored; a nested repository's folder gets its own scan once
+  opened.
+- A click on a folder opens or closes it. A click on a file opens it in the
+  editor as a preview tab, which the next one replaces; a double click keeps
+  it. Alt-click opens it on the editor's other side. Keyboard, while the tree
+  has it: ↑/↓ move, → opens a folder (or goes into it), ← closes it (or goes
+  to its parent), Enter opens, Space previews and keeps the keyboard in the
+  tree, Shift-↑/↓ select.
+- Cmd-click (Ctrl-click off macOS) adds a row to the selection or takes it
+  out; Shift-click selects a range from the anchor. A drag of a selected row
+  takes all the selected (a folder's contents go with it); the menu of a
+  selected row is for all of them: Add to Chat, Download…, Copy, Copy Path,
+  Copy Relative Path, and Delete or Move to Trash.
+- Dragging rows onto a folder (or under the list, for the shown folder) moves
+  them, after checking them all: a taken name, two of one name or a folder
+  into itself refuse the whole drop. A notification says what moved where and
+  the undo key. Dragging a row onto a terminal pastes its path (Herdr's
+  `drag_paths`). Files dropped from the desktop are uploaded into the folder
+  they land on.
+- The row's menu (a popup: this mod again, with `props.menu`): the name as a
+  heading, Add to Chat, Download…, Upload Files… and Upload Folder… (folders),
+  Open Diff and Open History (when the git-diff mod of Herdr Power Tools is
+  installed), the desktop apps for a local item (VS Code, Obsidian, the
+  default app, Show in File Manager), New File…, New Folder…, Find in
+  Folder… (when project-search is installed), Rename…, Duplicate, Copy and
+  Paste (macOS and Windows), Copy Path, Copy Relative Path, then Move to
+  Trash (macOS and Windows, here) or Delete Permanently…. A right-click on the
+  header or under the list: the folder's uploads, download, new file and
+  folder, and its path. ↑/↓ move, Enter runs, Esc closes.
+- A popup or a dialog is gone before what it asked for could run, so it
+  leaves a request in shared state (`file-transfer.request`, `ops.js`) and the
+  panel takes it on its next draw. Changes run one at a time.
+- Undo (Cmd-Z, Ctrl-Z elsewhere, while the tree has the keyboard) takes back
+  the last move, rename or Trash, within five minutes. A duplicate is named
+  `name copy.ext`, `name copy 2.ext`. A new file opens in the editor.
+- Moves and renames reach the editor: a tab of a moved file goes on under its
+  new path. A deleted file's tab closes, unless it has unsaved text, which
+  stays with a note that the file is gone.
+- Editor: one side or two. Each side has its tabs, its shown file and its
+  find bar; key commands go to the side that last had the keyboard. A tab
+  dragged onto the other side moves there; onto its own strip, in its order.
+  A side left empty closes. The tab's menu: Close, Pin or Unpin, Close Others,
+  Close to the Right, Close All (pinned tabs stay), Split Right and Split
+  Down (or Move to Other Side), Preview to the Side for Markdown, Copy Path,
+  Copy Relative Path, Add to Chat, Download…, Reveal in Files, and Open
+  History. The last tab closed shows the tree again.
+- Open files, their order, sides, pins, wrap, preview and unsaved text are
+  kept in the panel's `localStorage` (key `editor`) a moment after each
+  change; the panel's next start opens them again with the drafts.
+- A save writes only if the file is still what was read; else a notice offers
+  Keep my text or Load the file. A file without unsaved text takes what
+  changed on disk when it is looked at again. On a machine the file is read
+  and written through herdr-core (`remote.js`).
+- Changes since the last commit: the file's `HEAD` text is diffed with the
+  editor's text (diff.js) and drawn as marks in a strip beside it; ±N and
+  next-change/prev-change go through them.
+- Previews: Markdown rendered by `TextView.markdown` with its pictures (read
+  from the project, at most 32), find matches lit in it; pictures decoded to a
+  bounded PNG (sips on macOS; ImageMagick 7 or 6, else
+  `gdk-pixbuf-thumbnailer` on Linux) with fit, zoom, pan and 1:1; PDF pages
+  rendered with `pdftoppm` or `mutool`; Word, PowerPoint, Excel and
+  OpenDocument through LibreOffice (`document-preview.py`); CSV and sheets as
+  a paged grid, CSV cells edited in place; SVG as a picture; HTML as a
+  snapshot (`html-preview.py`) or in the browser. Staged under
+  `<app home>/data/file-transfer-preview/`.
+- Key commands arrive through `nextCommand()` and go to the editor while it is
+  shown, else to the tree: see keys.js for their default keys.
+- Header upload, or a folder row's upload: the system picker for files opens
+  (the menu also offers a folder). Download: the system folder picker opens
+  with the button "Download here".
+- Add to Chat finds the agent to type into: of the agents in the shown tab,
   the focused terminal if it is one, else the one marked focused, else the one
   that changed last; with no agent there, the focused terminal; with neither,
   a warning notification "No chat to add to". It focuses that terminal
   (`pane.focus {terminal}`), puts `@<relative path> ` on the clipboard (quoted
-  if it has spaces), runs `terminal.paste`, and after 500 ms puts the old
-  clipboard text back if the clipboard still holds the path.
+  if it has spaces; one for each item), runs `terminal.paste`, and after
+  500 ms puts the old clipboard text back if the clipboard still holds the
+  paths.
 - Ctrl-click (Cmd-click on macOS) on a file path in a terminal: the panel
   comes into view (its stack child is selected and hidden parents are shown)
-  and previews the file, selecting the line the path names. A file inside the
-  shown folder also has the folders above it opened in the tree. A folder
-  inside the shown folder is opened in the tree. A file elsewhere on the
-  terminal's machine is previewed by its absolute path, and its download
-  button downloads it. If no layout block holds the mod, it opens as a pane
-  to the right of the clicked pane. Paths that do not exist, and folders
-  outside the shown folder, are passed on.
+  and opens the file in the editor, selecting the line the path names. A
+  folder inside the shown folder is revealed and opened in the tree. If no
+  layout block holds the mod, it opens as a pane to the right of the clicked
+  pane. Paths that do not exist, and folders outside the shown folder, are
+  passed on.
+- A path the terminal shows over several rows reaches link.js as the part on
+  the row clicked (Herdr finds links one row at a time). link.js reads the
+  terminal's last 512 rows (`terminalRows`), finds the part there, and joins
+  the pieces next to it: across soft wraps (a row marked `wrapped`, the path
+  running to its edge) always, and across hard wraps (the path ends one row's
+  text and the next row's text, after its indent, goes on with path
+  characters) as candidates. The longest candidate that exists wins, before
+  the part itself; its `:line` suffix gives the line.
 - Ctrl-click on an http(s) URL opens it in this computer's browser.
 - Before a transfer starts, the destination is checked for the same names. If
   any are there, the question bar asks to Replace.
@@ -181,13 +183,14 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
   <folder>") or fails (with the error).
 - After an upload, the tree reloads at once.
 - Hovering a transfer's name shows where it goes and the method.
-- On Windows the transfer buttons and drops are off; the tree and the
-  editor still work.
+- On Windows the transfer buttons are off; the tree and the editor still work.
 
 ## Built from
 
-One mod, `mods/file-transfer/`, started as a copy of Herdr's shipped `files`
-mod (tree, git marks, refresh timing are its code, unchanged).
+One mod, `mods/file-transfer/`. Its tree started as Herdr's shipped `files`
+mod, by way of the `file-explorer` mod of Herdr Power Tools (Apache-2.0),
+whose menu, dialogs, file operations and selection it takes; its editor is
+that project's `file-editor` mod, made into a part of the panel.
 
 - `mod.json`: `{ "place": "none", "title": "File Transfer", "palette": [...],
   "link_handlers": [...] }` with one palette entry, "File Transfer: open
@@ -195,37 +198,65 @@ mod (tree, git marks, refresh timing are its code, unchanged).
   "file-transfer" }`, and the link rules `{ "kind": "file", "pattern": "." }`
   and `{ "kind": "url", "pattern": "^https?://" }`.
 - `link.js`: exports `handleLink`.
-- `main.js`: the view. Props: `method` (`"rsync" | "ssh" | "hc"`, optional)
-  forces how files travel.
+- `main.js`: the view: the tree, the transfers, and the host of the editor.
+  Opened with `props.menu`, `props.naming`, `props.confirm` or
+  `props.tabMenu` it is the menu, the name dialog, the delete question or a
+  tab's menu instead. Props: `method` (`"rsync" | "ssh" | "hc"`, optional)
+  forces how files travel; `streams` (1 to 16, default 4) is how many
+  connections a large transfer uses at once.
+- `editor.js`: `FileEditor` (made by the panel: `init(host, cx)`, `render`,
+  `command`, `open`, `moved`, `gone`, `current`, `unsaved`, `close`) and
+  `TabMenu`. It asks its host `editorShown()`, `editorClosed()`,
+  `reveal(path, on)`, `relative(path, on)`, `canTransfer()` and
+  `fileAction(name, path, on)`.
+- `keys.js`: the key commands' default keys, installed with `cx.bind_keys`
+  under `mod == file-transfer` (and `> Input` for those that must win in a
+  text field); a binding in keys.json's `mod:file-transfer` replaces one.
+- `menu.js`, `naming.js`, `confirm.js`: the popup and dialogs. `ops.js`: the
+  requests and what runs them. `selection.js`: selection, drop planning and
+  undo records. `icons.js` and `icons/`: Material Icon Theme's icons and the
+  map from names to them. `external-apps.js`, `app-config.js`: the desktop
+  apps of the menu. `sh.js`: `sh` everywhere (Git's on Windows).
+  `shortcut.js`: key labels.
+- `edit.js` (text tools), `diff.js` (change marks), `remote.js` (saving on a
+  machine), `preview.js`, `documents.js`, `markdown-media.js`,
+  `markdown-images.mjs`, `media-zoom.mjs`, `document-preview.py`,
+  `html-preview.py`: the editor's parts.
 - `transfer.sh`: a POSIX `sh` worker that runs on this computer.
-- Icons: `upload.svg`, `download.svg`, `close.svg`, `more.svg`, `save.svg`,
-  `arrow-up.svg`, `arrow-down.svg`,
-  `folder-plus.svg`, `file.svg`, `folder.svg`,
-  `chevron-right.svg`, `chevron-down.svg` (Lucide, 24px viewBox, stroke 2).
+- Lucide icons (24px viewBox, stroke 2): upload, download, close, more, chat,
+  save, arrows, chevrons, folder-plus, file, folder, pin, reveal, open, copy,
+  clipboard, file-plus, trash, square-pen, layers, search, clock, files,
+  git-compare, settings.
 
 To put it in place of the Files panel: `layout.clone { name: "main" }`, then
 in the clone give the block with id `files` the content
 `{ "mod": "file-transfer" }`. The block keeps its id, so the tab bar's Files
 button still opens it.
 
-`herdr` functions: `spaces`, `panes`, `focused`, `window`, `theme`, `settings`,
-`props`, `exec`, `hc`, `readTextFile`, `writeTextFile`, `watchFolder`, `home`, `appHome`,
-`pickFiles`, `pickFolder`, `notify`, `shared`; in `link.js`: `exec`, `run`,
-`panes`, `layout`, `setShared`. Elements: `div`, `svg`, `h_flex`, `v_flex`,
-`Editor`/`EditorState`, `Input`/`InputState`, with `.on_drop`, `.on_hover`,
-`.on_mouse_down("right")`, `.on_key_down`, `.tooltip`, `.frames`,
+`herdr` functions: `spaces`, `panes`, `focused`, `agents`, `window`, `theme`,
+`settings`, `props`, `exec`, `hc`, `readTextFile`, `writeTextFile`,
+`watchFolder`, `home`, `appHome`, `pickFiles`, `pickFolder`, `notify`,
+`shared`, `setShared`, `checking`, `nextCommand`, `keys`, `layout`, `run`,
+`openOverlay`, `closeOverlay`; `localStorage`. Elements: `div`, `svg`,
+`image`, `h_flex`, `v_flex`, `v_virtual_list`, `Editor`/`EditorState`,
+`Input`/`InputState`, `Textarea`, `TextView.markdown`, `ScrollHandle`,
+`Scrollbar`, with `.on_drop`, `.drag_paths`, `.on_window_mouse_move`,
+`.on_window_mouse_up`, `.on_mouse_down_out`, `.on_pinch`, `.on_scroll_wheel`,
+`.track_focus`, `.track_scroll`, `.on_key_down`, `.tooltip`, `.frames`,
 `.on_size_change`.
 
-Programs: `sh`, `tar`, `cp`, `rsync`, `ssh`, `split`, `hc`, and `xdg-open` or
-`open` on this computer; `sh`, `tar`, `dd`, `mktemp` and optionally `rsync` on
-the machine; `mkdir`, `mv`, `rm` where the shown folder is.
+Programs: `sh`, `tar`, `cp`, `rsync`, `ssh`, `split`, `dd`, `od`, `du`, `hc`,
+`git`, optionally `gzip`, `python3`, `pdftoppm`/`pdfinfo` or `mutool`,
+`soffice`, ImageMagick or `gdk-pixbuf-thumbnailer`, `gdbus`, and `xdg-open`
+or `open` on this computer; `sh`, `tar`,
+`dd`, `du`, `mktemp`, `git` and optionally `rsync` and `gzip` on the machine;
+`mkdir`, `mv`, `cp`, `rm` where the shown folder is.
 
-New folder, rename and delete each run one `sh -c` script through
-`exec(..., { on })` with a 10 minute timeout: `mkdir -- <path>`,
-`mv -- <from> <to>`, both after checking that the new name is free (`-e` or
-`-L`), and `rm -rf -- <path>`. The absolute paths and the machine are fixed
-when the question opens. Names that are empty, `.`, `..` or contain `/` are
-refused before anything runs.
+The file operations (`ops.js`) each run one `sh -c` script where the folder
+is: make, move, copy and delete refuse a name that is taken and report a
+source that is gone with their own exit codes. The Trash is macOS's
+`/usr/bin/trash` and Windows' Recycle Bin. Names that are empty, `.`, `..`,
+or contain `/` or control characters are refused before anything runs.
 
 `handleLink({ link, source })`: for a URL, runs `xdg-open`, then `open`, then
 `cmd /c start`, and answers "handled" at the first that exits 0, else "pass".
@@ -240,12 +271,15 @@ on each stack above it and `layout.show` on each hidden node, and answers
 "handled". The view reads the shared value on every render, acts once per
 `id`, and ignores one older than 15 seconds (shared values outlive a restart).
 
-`transfer.sh` commands, all called through `exec("sh", [script, ...])`:
+`transfer.sh` commands, all called through `exec("sh", [script, ...])`
+(`start` through `exec("env", ["HFT_STREAMS=<n>", "HFT_GZIP=<0|1>", "sh", script, ...])`):
 
-- `probe <ssh-target>` prints `rsync`, `ssh` or `hc`: it logs in with
+- `probe <ssh-target>` prints `rsync`, `ssh` or `hc`, followed by ` gz` when
+  both sides have `gzip`: it logs in with
   `ssh -o BatchMode=yes -o ConnectTimeout=15`, then checks for a local rsync
   of at least 3.1 and a remote one of at least 3.0, else for `tar` on both
-  sides, else `hc`.
+  sides, else `hc`. The view keeps the answer per machine for 10 minutes and
+  probes even when `method` is forced (except to `hc`), to learn about gzip.
 - `start <job-folder> <method> <up|down> <remote> <dest> <src>...` starts a
   detached worker in its own process group and returns at once. The worker
   writes `log`, `pid` and, when it ends, `rc` into the job folder.
@@ -254,10 +288,28 @@ on each stack above it and `layout.show` on each hidden node, and answers
 - `clean <job-folder>` deletes the job folder.
 
 Methods: `local` is `cp -Rp`. `rsync` is
-`rsync -a -s --partial --no-inc-recursive --info=progress2 -e "ssh ..."`.
-`ssh` pipes `tar -cf -` into `tar -xf -` through ssh. `hc` makes a tar
-archive, moves it in 4 MiB pieces with `hc exec --on <machine> [-i]`, and
-unpacks it on the other side. Archives are built as `-C <parent> ./<name>` for
+`rsync -a -s -z --partial --no-inc-recursive --info=progress2 -e "ssh ..."`.
+`ssh` pipes `tar -cf - | gzip -1` into `gzip -dc | tar -xf -` through ssh
+(without gzip when `HFT_GZIP` is not 1). `hc` makes a tar archive, gzip'd when
+both sides have gzip, moves it in 4 MiB pieces with
+`hc exec --on <machine> [-i]`, `HFT_STREAMS` at a time with one retry each,
+and unpacks it on the other side.
+
+Parallel ssh, for `rsync` and `ssh` when `HFT_STREAMS` is over 1. Upload,
+when the items take at least `HFT_PAR_MIN` bytes (16 MiB): the archive is
+written to the job folder, cut into up to `HFT_STREAMS` ranges of whole
+1 MiB blocks, and each range goes `dd | ssh` into
+`${TMPDIR:-/tmp}/herdr-file-transfer.<12 random hex>/p.<k>` on the machine,
+which echoes the part's size every second for progress. A last connection
+checks every part's size, unpacks `cat p.* | gzip -dc | tar -xf -`, and
+removes the folder. Download (always, so a small one needs one connection):
+one connection runs a script that measures the items with `du`; under 16 MiB
+it answers `S gz|raw` and streams the archive on the same connection; else it
+writes the archive into the temporary folder and answers
+`P gz|raw <folder> <bytes>`, and the parts come back with `ssh dd` in
+parallel, are checked against the size, and are joined and unpacked here
+while the machine's copy is removed. Progress lines read
+`<done> of <total> MB  <rate> MB/s  <n>%`. Archives are built as `-C <parent> ./<name>` for
 each item, so they hold only the picked names.
 
 The machine's ssh target comes from `hc machine ls --json` (`target`, and
@@ -287,8 +339,6 @@ and drops finished ones after 8 seconds. Job folders are in
   whole maximum height even with one line. List at most four instead.
 - `refreshIfDue` does nothing while the window is inactive. Call `refresh`
   directly after an upload.
-- A row's drop must stop the tree's drop from also firing: the row records
-  the time and the tree ignores drops within 200 ms of it.
 - A row's action buttons call `cx.stop_propagation()` so the row itself is
   not clicked.
 - There is no element width in percent. The progress bar's width comes from
@@ -298,9 +348,6 @@ and drops finished ones after 8 seconds. Job folders are in
   request for 1.5 seconds and apply it again after such a change.
 - Herdr adds the mod to `link_handlers` only on a personal layout. Shipped
   layouts never run it.
-- Build the question bar's buttons by reassigning (`buttons =
-  buttons.child(...)`), not by calling `.child` for its side effect.
-- Esc reaches the question bar only while its input has the keyboard.
 - `writeTextFile` works on this computer only. On a machine, save with
   `exec("sh", ...)`: `exec` has no stdin, so pass the text as arguments, at
   most 32,768 UTF-16 units each (Linux refuses one argument over 128 KiB), not
@@ -312,36 +359,33 @@ and drops finished ones after 8 seconds. Job folders are in
   passes what is on disk now as `expected`.
 - `readTextFile` turns invalid UTF-8 into U+FFFD. Saving that text would
   change the file's bytes, so such files are read-only.
-- Cmd-S: `on_key_down` on the panel's root sees keys while the editor holds
-  the keyboard; compare `e.keystroke` with `"cmd-s"`, which means Ctrl-S on
-  Linux and Windows. No `keys.json` entry is needed.
-- The editor has no find or highlight of its own. `set_selected_range`
-  shows a match and scrolls to it. `replace(text)` replaces the selection
-  as one undo step, so Replace all selects the whole text and replaces it
-  with the new text once. Call the draft update yourself after a
-  programmatic replace.
-- Enter in an `Input` fires `submit`; Shift-Enter reaches the bar's
-  `on_key_down` and may also submit. Record when Shift-Enter was pressed and
-  ignore a submit within 100 ms of it.
-- All per-file state lives on the tab object. The view's `file`, `code`,
-  `original`, `readonly`, `saving` and `fileError` are getters of the shown
-  tab, so code written for one open file keeps working, and an assignment to
-  one throws: write to the tab instead.
+- A row's drop calls `cx.stop_propagation()` so the tree's own drop does
+  not also fire.
+- A key bound in keys.json's section `mod:<name> > Input` binds nothing since
+  Herdr 0.1.17: keys that must win inside a text field are installed with
+  `cx.bind_keys` under `mod == <name> > Input`. Herdr drops script bindings
+  whenever keys.json changes, so install them again when `keys()` changes;
+  `bind_keys` is illegal in `render`, so do it a `cx.sleep(0)` later.
+- A task begun in `render` must `await cx.sleep(0)` first, never `await
+  null`: that continuation can run as another mod.
+- Read `props()` in `init` and `render` only. Views with the same props share
+  `localStorage`.
+- A popup or dialog is a new copy of the mod: it cannot run what it asks for.
+  It leaves a request in shared state for the panel.
+- On a mod pane's focus Herdr gives the keyboard to the window on its next
+  draw: take it back a moment later where it must stay.
 - There is no command to type text into a terminal: `terminal.send_key`
   takes one key, and `terminal.paste` pastes the clipboard into the focused
   terminal. Focus the terminal first, then paste. `read_from_clipboard` is
   `undefined` for an image, which cannot be put back.
-- Herdr binds Cmd-W, Ctrl-Tab and Cmd-Alt-arrows globally. Do not take them
-  for file tabs.
-- Keep drafts on the `globalThis` store, not on the view: the view is made
-  again on reload and when the shown folder changes.
-- `set_selected_range` on the editor's `EditorState` is what scrolls to the
-  line; there is no scroll call.
-- The mod's folder name is the constant `MOD` at the top of `main.js` and of
-  `link.js`. Icons, `transfer.sh` and the layout block are found through it; change it if
+- GPUI's `image` has no error callback: decode a picture to a bounded PNG
+  first, and give each version a new path, or GPUI shows its cached texture.
+- The mod's folder name is written in several files (`MOD` in keys.js and
+  link.js, and the icon and helper paths): replace every `file-transfer` if
   the folder is renamed.
-- The system pickers and drag and drop cannot be driven from a script. Check
-  them by hand.
+- The system pickers, pointer drags and real key presses cannot be driven
+  from a script. Check them by hand. The rest is covered by `node --test
+  'tests/*.test.mjs'`, which runs the panel against stand-ins for Herdr.
 - It assumes macOS or Linux where the app runs, and a Unix-like machine.
 
 ## Done when
@@ -361,39 +405,38 @@ and drops finished ones after 8 seconds. Job folders are in
 - Uploading into a folder that was deleted on the machine shows "Failed" with
   the error under it and posts an error notification.
 - In a space on this computer, a download copies the item to the picked folder.
-- In a row's menu, Rename to a free name renames the item on the machine and
-  in the tree; to a taken name shows "That name is already taken" and changes
-  nothing.
-- New folder from the header makes the folder in the shown folder; from a
-  folder's menu, inside that folder.
-- Copy relative path on `src/app.js` puts `src/app.js` on the clipboard; Copy
-  path puts its full path there.
-- With Claude Code running in the tab, Add to chat on a file puts
+- `node --test 'tests/*.test.mjs'` passes.
+- In a row's menu, Rename… to a free name renames the item on the machine and
+  in the tree; to a taken name refuses and changes nothing. Undo renames it
+  back.
+- Dragging two selected files onto a folder moves both, and one undo moves
+  both back. Dragging a row onto a terminal pastes its path there.
+- New File… in a folder's menu makes the file there and opens it in the
+  editor. New Folder… from the header's button makes it in the shown folder.
+- Copy Relative Path on `src/app.js` puts `src/app.js` on the clipboard; Copy
+  Path puts its full path there.
+- With Claude Code running in the tab, Add to Chat on a file puts
   `@src/app.js ` in its prompt, the keyboard is in that terminal, and a
   second later the clipboard holds what it held before.
-- Delete, then Delete again, removes a folder and what is in it; Cancel or a
-  single click removes nothing.
+- On Linux, Delete Permanently… asks, and Delete Permanently removes a folder
+  and what is in it; Cancel removes nothing. Its open tab closes.
+- The tree shows file type icons, `node_modules` faded in a repository that
+  ignores it, and a dot on a folder with a changed file inside.
 - With the panel closed, a Ctrl-click on `/tmp/x.txt:40` in a terminal on an
   ssh machine opens the panel on that file with line 40 in view; on
-  `sub/file.txt`, the file is previewed and "←" shows `sub` opened; on
   `https://example.com`, the browser opens it.
-- Opening a text file, typing and pressing Cmd-S (Ctrl-S on Linux) saves it,
+- Opening a text file, typing and pressing Ctrl-S (Cmd-S on macOS) saves it,
   locally and on an ssh machine; `cat` on the machine shows the new text, and
-  its mode and owner are unchanged. A file with CRLF endings keeps them.
-- Typing, going to another terminal and back: the tab is still there with
-  the edits, and the file's row shows ●. Closing its tab asks; Discard closes
-  it and the file on disk is unchanged.
+  its mode and owner are unchanged.
+- Typing, then quitting and starting Herdr again: the file is open again with
+  the typed text, unsaved, and its row shows ●.
 - Clicking three files in turn leaves one italic tab; double-clicking one
-  leaves it upright and the next click adds a second tab. Switching tabs
-  keeps each one's cursor. Editing a file in a terminal, then showing its
-  clean tab, shows the new text.
-- Changing the file in a terminal after opening it, then saving, asks Keep
-  mine or Use the disk's; each does what it says.
-- A file with invalid UTF-8 opens read-only with the note under it.
-- Cmd-F with "foo" selected finds every "foo" with the right count; Enter
-  walks through them and wraps. "Aa", "ab" and ".*" change the count as
-  expected; `a(` with ".*" reads "Invalid regular expression".
-- Replace with `(\w+)=(\w+)` → `$2=$1` swaps one pair at a time; All swaps
-  the rest, and one Cmd-Z brings them back. The file then shows ●.
+  leaves it upright and the next click adds a second tab.
+- Changing the file in a terminal while it has unsaved text shows the notice;
+  Keep my text and Load the file each do what they say.
+- Ctrl-\ puts the file on a second side; Preview to the Side on a Markdown
+  file shows its rendered page beside the text, following the typing.
+- A PDF, a picture, a Word file and a CSV each show their preview; a CSV
+  cell edited and saved changes that cell in the file.
 - Opened with the palette entry, the pane shows the folder of the terminal
   beside it.
