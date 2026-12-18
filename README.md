@@ -122,6 +122,8 @@ one key away. A cloned layout does not pick up later changes Herdr makes to
 
 ### The tree
 
+![The tree: file type icons, git marks and two transfers under way](tree.png)
+
 | To | Do |
 |---|---|
 | Open a file | Click its row: it opens in the editor, in the tree's place. A single click opens a preview tab that the next click replaces; double-click to keep it open |
@@ -456,6 +458,12 @@ and File Editor mods of
 (Apache-2.0). File type icons are from
 [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme)
 (MIT), the others from [Lucide](https://lucide.dev) (ISC).
+
+## The gallery cover
+
+`preview.png`, the picture Herdr's mod gallery shows, is drawn by
+`python3 docs/cover.py` from the screenshots in `docs/cover/` (it needs Pillow
+and the Ubuntu Sans font).
 
 ## Tests
 
