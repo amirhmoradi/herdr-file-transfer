@@ -31,6 +31,15 @@ Ctrl+Click in a terminal or an agent's conversation, as an IDE does.
   ignores faded, a dot on folders with changes inside, the file you are
   editing highlighted. Select several rows with Ctrl+click (Cmd on macOS),
   Shift+click or Shift+↑/↓, and move through the tree with the arrow keys.
+- **Go anywhere**: Up one level, Go to /, Show as Root on any folder, and one
+  click back to the terminal's folder. Hide hidden files, see file sizes, and
+  Calculate Size for a folder.
+- **Two trees**: your terminal's folder on top and **this computer** below.
+  Copy, Cut and Paste between folders, between the two trees, and between two
+  machines (through this computer). Select Files puts a checkbox on every row.
+- **Tools**: extract archives (zip, tar, gz, bz2, xz, zst), change
+  permissions, open a file in VS Code, Cursor or Zed (also over SSH for a
+  machine's file), or edit it in a terminal with vi, nano or helix.
 - **Drag a row onto a terminal** to paste its path there.
 - **Copy a path or add it to the chat**: right-click a file or folder (or a
   tab) to copy its relative or full path, or to type `@path` into the agent
@@ -40,9 +49,10 @@ Ctrl+Click in a terminal or an agent's conversation, as an IDE does.
   changed since the last commit marked beside the text, and two files side by
   side. **Unsaved text survives** closing the panel and restarting Herdr, and
   a file changed on disk is never overwritten without asking.
-- **Previews** of Markdown (rendered, with its pictures), pictures (zoom and
-  pan), PDF, Word, PowerPoint and Excel files, CSV as a grid you can edit, SVG
-  and HTML.
+- **Previews** of Markdown (rendered, with its pictures and Mermaid
+  diagrams), pictures (zoom and pan), PDF (also two pages side by side), Word,
+  PowerPoint and Excel files, CSV as a grid you can edit, SVG and HTML, and
+  any of them in a full tab of its own.
 - **Ctrl+Click a path** (Cmd+Click on macOS) in a terminal or an agent's
   conversation to open the file in the panel, at the line the text names
   (`src/app.py:42`). The file can be anywhere on the terminal's machine, such
@@ -58,8 +68,10 @@ Ctrl+Click in a terminal or an agent's conversation, as an IDE does.
   mod's commands, and they keep running if the panel reloads.
 
 The tree and the editor come from the File Explorer and File Editor mods of
-[Herdr Power Tools](https://github.com/stefanoginella/herdr-powertools), made
-into one panel with the transfers.
+[Herdr Power Tools](https://github.com/stefanoginella/herdr-powertools), and the
+browsing, the two trees and the tools from
+[Filer Pro](https://github.com/Srv-02/herdr-filerpro), made into one panel with
+the transfers.
 
 ## Requirements
 
@@ -67,6 +79,8 @@ into one panel with the transfers.
 |---|---|
 | Your computer (where the Herdr app runs) | macOS or Linux, with `sh`, `tar` and `ssh`. `rsync` 3.1 or newer is optional and gives the best transfers. |
 | The remote machine | A Unix-like system with `sh` and `tar`. `rsync` 3.0 or newer is optional. |
+| Mermaid diagrams (optional, on your computer) | Node.js |
+| Archives (optional, where the archive is) | `tar` and `gzip`, `bzip2`, `xz` or `zstd` for its kind; `unzip` for zip |
 | Previews (optional, on your computer) | `python3`. PDF: Poppler (`pdftoppm`, `pdfinfo`) or MuPDF (`mutool`). Word, PowerPoint and Excel: LibreOffice (`soffice`). Pictures: built in on macOS; on Linux ImageMagick, or GNOME's `gdk-pixbuf-thumbnailer` for the common formats. |
 
 A preview whose tool is missing says so; the rest of the panel works without
@@ -142,9 +156,16 @@ one key away. A cloned layout does not pick up later changes Herdr makes to
 | Rename, duplicate | Right-click: **Rename…** or **Duplicate** |
 | Delete | Right-click: **Delete Permanently…** (or **Move to Trash** on macOS and Windows), or the Delete key on the selected rows |
 | Undo the last move, rename or Trash | Ctrl+Z (Cmd+Z on macOS) in the tree, within five minutes |
+| Go up, to /, or back to the terminal's folder | The buttons at the left of the line under the header |
+| Show a folder alone | Double-click it, or **Show as Root** in its menu |
 | Copy paths | Right-click: **Copy Path** or **Copy Relative Path**; or Alt+Shift+C and Alt+Shift+R on the selected rows |
 | Add files or folders to the chat | Right-click (one row or several): **Add to Chat** |
 | Open in an app | Right-click a local file or folder: **Open in VS Code**, **Open with Default App**, **Show in File Manager** (the apps found on this computer) |
+| Open a machine's file in your editor | Right-click it: **Open in VS Code over SSH** (or Cursor, Zed) |
+| Edit in a terminal | Right-click a file: **Edit in Terminal** (a terminal split under yours, with vi, nano or the editor in Settings) |
+| Extract an archive | Right-click it: **Extract Here**, or **Extract to "name/"** |
+| Change permissions | Right-click: **Permissions…** |
+| Settings | The gear in the header |
 | Cancel a running transfer | Click the ✕ on its line in the strip at the bottom |
 | Clear a failed transfer | Click the ✕ on its line (finished ones clear themselves after 8 seconds) |
 
@@ -159,6 +180,93 @@ A name that is already taken is refused, never overwritten. Where there is no
 Trash (Linux, and every remote machine), **delete is permanent**: the panel
 names what will go and waits for you to confirm, and a folder goes with
 everything in it.
+
+### Browsing
+
+The line under the header says where the tree is, with:
+
+- **↰ Up one level** and **/ Go to /**: the tree shows that folder instead of
+  the terminal's, and keeps doing so when the terminal changes folder, until
+  you go back. Open folders that are still in sight stay open.
+- **Back to the terminal's folder** (the folder button, while another is shown).
+- **Refresh**: reads the folder again. Folders on other machines are not
+  looked at on a timer (nothing runs there while you only look) unless
+  **Look for changes on other machines** is on in Settings; your own changes
+  and coming back to the window read them again.
+- **⋯ Folder actions**: the shown folder's menu: uploads, Paste, Select Files,
+  new file and folder, **Hide Hidden Files** / **Show Hidden Files**,
+  **Show File Sizes** / **Hide File Sizes**, and **Calculate Size**.
+
+**Show as Root** in a folder's menu, or a double-click on a folder, shows that
+folder alone. **Calculate Size** adds up everything in a folder and shows it
+on its row, with a `~` (a `+` when some folders could not be read); it stops
+after two minutes.
+
+### Two trees and moving
+
+**This computer** (the laptop button in the header, or Settings) adds a tree of
+a folder on this computer under the terminal's (your home folder, or the one
+set in Settings). Drag the line between them to share the height; ✕ closes it.
+Each tree has its own location line, Show as Root and Refresh.
+
+- **Download to This Computer** in a row's menu of a machine's tree copies the
+  item into the lower tree's folder; **Upload to *machine*** does the
+  opposite from the lower tree. Between two folders of this computer it reads
+  **Copy to *folder***.
+- **Copy** or **Cut** in a menu (or the selection bar), then **Paste** in any
+  folder's menu, of either tree: on one machine with `cp` or `mv`; between
+  this computer and a machine as an upload or a download; between two
+  machines through a folder of this computer, removed after. What was cut is
+  removed only once its copy is in place. Pasted into the folder it is in, a
+  copy is a duplicate (`notes copy.md`).
+- Names already at the destination are asked about first: **Replace** or
+  **Skip Those**.
+- **Select Files** (in a menu) puts a checkbox on every row: a click selects,
+  and the bar under the tree acts on all of them: Add to Chat, send to the
+  other tree, Download…, Copy, Cut, Delete. ✕ ends it.
+
+### Tools
+
+- **Extract Here** puts what is in an archive beside it, and refuses a name
+  already there (nothing is overwritten). **Extract to "name/"** puts it in a
+  new folder. It runs where the archive is, here or on a machine; the
+  archive is never changed, and one with absolute paths or `..` in it is
+  refused before anything is written. Links that point outside what came out
+  are reported.
+- **Permissions…** shows the mode as Owner / Group / Others by Read / Write /
+  Execute and as octal, in step. It warns before you make something writable
+  by everyone or take away your own access. For a folder, **Also everything
+  inside** applies Read and Write to what it holds and Execute to its folders
+  and to the files that already had it. Links are never changed; setuid,
+  setgid and sticky bits are kept. No `sudo`, no `chown`.
+- **Open in VS Code / Cursor / Zed** appear for the editors installed here.
+  For a file on another machine they open it over SSH (VS Code and Cursor
+  through Remote - SSH, Zed through its `ssh://` paths), using the machine's
+  ssh address; a machine reached only through herdr-core has none.
+- **Edit in Terminal** opens the file in a terminal split under yours, on its
+  machine: the editor set in Settings, else `$VISUAL`, `$EDITOR` or `vi`.
+
+### Editors
+
+To offer another desktop editor, add it to the `editors` list of the panel's
+settings, which Herdr keeps in `~/.config/herdr-app/shared.json` under
+`file-transfer.settings` (edit it while Herdr is closed):
+
+```json
+"editors": [
+  { "name": "Sublime Text", "command": "subl", "args": ["{path}"] },
+  { "name": "Neovide", "command": "neovide", "args": ["{path}"], "remote": ["--server", "{host}", "{path}"] }
+]
+```
+
+`remote`, when given, is what opens a machine's file (`{host}` is its ssh
+address).
+
+### Settings
+
+The gear in the header: Hide hidden files, Show file sizes, Show this
+computer's tree and where it starts, Look for changes on other machines, and
+the program Edit in Terminal uses. Every change applies at once.
 
 ## Editing files
 
@@ -234,13 +342,18 @@ Each key is a command of the mod (`file-transfer.save`, `file-transfer.bold`,
 
 | File | Shows |
 |---|---|
-| Markdown | Rendered, with its pictures; Ctrl+Shift+V toggles. **Preview to the Side** keeps a live rendered page beside the text |
+| Markdown | Rendered, with its pictures; Ctrl+Shift+V toggles. **Preview to the Side** keeps a live rendered page beside the text. A ```` ```mermaid ```` block is drawn as a diagram in the theme's colors (with Node.js; without it the block stays as text) |
 | Pictures (PNG, JPEG, GIF, WebP, BMP, TIFF, HEIC, AVIF, ICO) | Fit to the panel; zoom with the buttons, +, -, Ctrl+scroll or a pinch, drag to pan, double-click for 1:1 |
-| PDF | Its pages, scrolled, with thumbnails and zoom |
+| PDF | Its pages, scrolled, with thumbnails and zoom (Fit, Width, 1:1). **Two Pages** shows them side by side, as a book opens |
 | Word, PowerPoint, Excel, OpenDocument | Rendered through LibreOffice; Excel sheets as a grid |
 | CSV | A grid: double-click a cell to edit it, drag a column edge to resize. The change is saved with the file |
 | SVG | Rendered, or its text |
 | HTML | A snapshot of the page, or **Open in Browser** |
+
+**Full Tab** beside the tabs shows the file in a Herdr tab of its own, as large
+as the window, rendered when it has a preview; it closes with the tab.
+**Save a Copy** (in a tab's menu, or Ctrl+Shift+S) writes the text as it is
+now into `name copy.ext` beside the file and opens it.
 
 A preview is made on your computer, also for a file on a remote machine (a
 temporary copy is fetched). Files over 50 MB are not previewed.
@@ -359,8 +472,18 @@ A Herdr mod is trusted code. This one:
 - runs `sh`, `tar`, `gzip`, `dd` and, with rsync, `rsync --server` on the
   remote machine, with a temporary folder under its `$TMPDIR` (or `/tmp`)
   that it removes when the transfer ends;
-- runs `mkdir`, `mv` and `rm -rf` where the shown folder is, only on the item
-  you named and, for delete, only after you confirm;
+- runs `mkdir`, `mv`, `cp` and `rm -rf` where the shown folder is, only on the
+  items you named and, for delete, only after you confirm; `git status` to mark
+  changes; `stat` for file sizes and `find` and `stat` for Calculate Size;
+- runs `chmod` (Permissions…), and `tar`, `unzip`, `gzip`, `bzip2`, `xz` or
+  `zstd` (Extract) where the item is, with a temporary folder beside the
+  archive that it removes;
+- runs `node` on your computer to draw Mermaid diagrams, into
+  `~/.config/herdr-app/data/file-transfer-diagrams/`; and `pdftoppm`,
+  `soffice`, `python3` and ImageMagick or `gdk-pixbuf-thumbnailer` for
+  previews, into `~/.config/herdr-app/data/file-transfer-preview/`;
+- runs `code`, `cursor`, `zed` (or the editors you add) when you open a file
+  in them, and a terminal with your editor for Edit in Terminal;
 - writes a file you edit when you save it; on a remote machine through `sh`,
   `mktemp`, `printf` and `cat`, with a temporary file it deletes afterwards;
 - runs `xdg-open` or `open` with a URL you Ctrl+Clicked;
@@ -368,6 +491,8 @@ A Herdr mod is trusted code. This one:
 - keeps a log for each running transfer under
   `~/.cache/herdr-file-transfer/jobs/` and deletes it when the transfer
   succeeds or you dismiss it;
+- passes a copy between two machines through
+  `~/.cache/herdr-file-transfer/relay/`, removed after;
 - makes no network connection other than to your own machines.
 
 All of the transfer logic is in one shell script,
@@ -392,6 +517,11 @@ can read and run by hand. Link handling is in
   would expect. There is no size warning before it starts.
 - The tree keeps the Files panel's limits: 500 entries per folder, 5,000 in
   total.
+- Copying between two machines goes through this computer and needs room for
+  it there; it has not been tested against two real machines.
+- At most 20 Mermaid diagrams a page, of up to 20,000 characters each.
+- Extracting runs as one command, so it stops after 10 minutes. Encrypted zip
+  files are not supported.
 
 ## Troubleshooting
 
@@ -455,7 +585,10 @@ The tree and git marks are derived from the `files` mod that ships with
 Herdr; the tree's tools, the editor and its previews from the File Explorer
 and File Editor mods of
 [Herdr Power Tools](https://github.com/stefanoginella/herdr-powertools)
-(Apache-2.0). File type icons are from
+(Apache-2.0); the browsing, the two trees, the tools and the Mermaid drawing
+from [Filer Pro](https://github.com/Srv-02/herdr-filerpro) (MIT), with
+beautiful-mermaid (MIT), elkjs (EPL-2.0) and entities (BSD-2-Clause) bundled
+for the diagrams. File type icons are from
 [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme)
 (MIT), the others from [Lucide](https://lucide.dev) (ISC).
 

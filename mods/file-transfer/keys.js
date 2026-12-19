@@ -51,6 +51,9 @@ const DEFAULTS = [
   ["other-side", "cmd-alt-\\", "ctrl-shift-\\", true],
   // The tree's. Undo takes back the last move, rename or Trash; in the editor's text, the
   // text's own undo comes first (it is bound deeper).
+  ["save-copy", "cmd-shift-s", "ctrl-shift-s", true],
+  // No key by default: Cmd-, and Ctrl-, are Herdr's own Settings.
+  ["settings", null, null, false],
   ["undo", "cmd-z", "ctrl-z", false],
   ["copy-path", "cmd-alt-c", "alt-shift-c", false],
   ["copy-relative-path", "cmd-alt-shift-c", "alt-shift-r", false],

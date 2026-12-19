@@ -184,13 +184,67 @@ A card that fills its block: `background` fill, 1px `border`, 10px corners,
 - After an upload, the tree reloads at once.
 - Hovering a transfer's name shows where it goes and the method.
 - On Windows the transfer buttons are off; the tree and the editor still work.
+- A 30px line under the header (tree only): Up one level, Go to /, the shown
+  folder's path (`~/…`, cut at the front), Back to the terminal's folder (while
+  another is shown), Refresh and ⋯ (the folder's menu). The folder shown instead
+  of a terminal's is kept per terminal (a pane id) on `globalThis`
+  (`file-transfer.nav.v1`) until Back, or a change of machine; open folders
+  are carried over (browse.js `carryFolders`). Double-click on a folder and
+  Show as Root show it. A machine's folder is read again only on Refresh,
+  after the panel's own changes and on coming back to the window, unless
+  `poll_machines` is on. `/` and folders above home are polled, not watched.
+- Settings are one shared value, `file-transfer.settings` (prefs.js), read by
+  the panel, the menu and the dialogs: `hide_dotfiles`, `show_sizes`,
+  `poll_machines`, `this_computer`, `this_computer_root`, `split`, `editors`,
+  `terminal_editor`. The gear opens the Settings dialog (props
+  `{ settings: true }`).
+- File sizes come from the listing script (`stat` per file) and show in 11px
+  `dim` at the row's right. Calculate Size runs a `find … -exec stat` sum with
+  a two minute watchdog and shows `~1.2 MB` on the folder's row.
+- Show This Computer adds a second tree under the first: the same class,
+  made with `Object.create(FileTransfer.prototype)` (a `new` View would be
+  started as a second panel by Herdr) a `cx.sleep(0)` after the draw that saw
+  the setting (no focus handle in a draw), fixed to a local folder, sharing
+  the panel's editor, transfers and questions. A 5px line between them
+  resizes; its 28px head says "This computer" with ✕.
+- Copy / Cut / Paste use a shared clipboard `file-transfer.clip`
+  `{ op, on, paths }`. Paste: same machine `cp -Rp` / `mv` (PLACE script);
+  this computer to a machine an upload, the other way a download, machine
+  to machine a download into `~/.cache/herdr-file-transfer/relay/<id>` then
+  an upload (jobs chain with `then`). Cut removes the originals after the copy
+  succeeded. Taken names ask Replace or Skip Those.
+- Select Files puts a 14px checkbox on each row; a click toggles; a 32px bar
+  under the tree: "N selected", Add to Chat, send, Download…, Copy, Cut,
+  Delete, ✕.
+- Extract Here / Extract to "stem/" (archives.js EXTRACT, one `sh -c` where
+  the archive is): lists the entries and refuses absolute paths and `..`,
+  unpacks into `.extract.XXXXXX` beside it, reports links pointing outside,
+  then moves what came out in place, refusing a taken name.
+- Permissions… (perms.js, a 460×360 dialog): a 3×3 matrix of 16px boxes and
+  an octal field in step, warnings in `blocked`, "Also everything inside" for
+  folders (`chmod u=rwX,…` on everything but links). Special bits are kept.
+- Open in VS Code / Cursor / Zed (editors.js) for the installed ones; over SSH
+  for a machine's file with the target transfers use. Edit in Terminal:
+  `pane.split { direction: "down", argv }` under the terminal, same machine.
+- Markdown ```` ```mermaid ```` fences become pictures (diagrams.js): Node runs
+  bin/render-mermaid.mjs with the bundled renderer, into
+  `data/file-transfer-diagrams/<hash>.svg` with a `.json` beside it holding
+  the full key; a failure shows the fence as code with the reason under it.
+- Full Tab: `tab.new { mod: "file-transfer", props: { viewer: { path, on,
+  preview } } }`; that copy shows only the editor and closes its tab with
+  its last file. PDF Two Pages shows the odd page and the next side by side,
+  ‹ › step two; Width scales the page to the pane's width.
+- Save a Copy writes `stem copy[ n].ext` beside the file with `expected:
+  null` (never over a file) and opens it.
 
 ## Built from
 
 One mod, `mods/file-transfer/`. Its tree started as Herdr's shipped `files`
 mod, by way of the `file-explorer` mod of Herdr Power Tools (Apache-2.0),
 whose menu, dialogs, file operations and selection it takes; its editor is
-that project's `file-editor` mod, made into a part of the panel.
+that project's `file-editor` mod, made into a part of the panel. The
+browsing, the two trees, the tools and the Mermaid drawing follow Filer Pro
+(https://github.com/Srv-02/herdr-filerpro, MIT).
 
 - `mod.json`: `{ "place": "none", "title": "File Transfer", "palette": [...],
   "link_handlers": [...] }` with one palette entry, "File Transfer: open
@@ -222,6 +276,11 @@ that project's `file-editor` mod, made into a part of the panel.
   machine), `preview.js`, `documents.js`, `markdown-media.js`,
   `markdown-images.mjs`, `media-zoom.mjs`, `document-preview.py`,
   `html-preview.py`: the editor's parts.
+- `browse.js` (navigation, hidden files, sizes), `prefs.js` (settings),
+  `settings.js` (its dialog), `archives.js`, `perms.js` (its dialog),
+  `editors.js`, `diagrams.js`, `mermaid.js`, `bin/render-mermaid.mjs` and
+  `mermaid.bundle.js` (beautiful-mermaid with elkjs, run by Node only), and
+  `licenses/` for the bundle's notices.
 - `transfer.sh`: a POSIX `sh` worker that runs on this computer.
 - Lucide icons (24px viewBox, stroke 2): upload, download, close, more, chat,
   save, arrows, chevrons, folder-plus, file, folder, pin, reveal, open, copy,
@@ -406,6 +465,20 @@ and drops finished ones after 8 seconds. Job folders are in
   the error under it and posts an error notification.
 - In a space on this computer, a download copies the item to the picked folder.
 - `node --test 'tests/*.test.mjs'` passes.
+- Up shows the parent with the old folder open; Back returns; `cd` in the
+  terminal does not move the tree while it is away. Double-click on a folder
+  shows it alone.
+- Hide Hidden Files hides `.env` and `.gitignore`; Show File Sizes shows
+  `61 B` on a file; Calculate Size shows `~…` on a folder.
+- With This computer on, Download to This Computer on a machine's file puts it
+  in the lower tree's folder. Cut on a file there and Paste in a folder of the
+  upper tree moves it. Paste where the name exists asks Replace or Skip Those.
+- Extract to "pkg/" on `pkg.tar.gz` makes `pkg/` with its files; again, it is
+  refused; a tar with `/etc/passwd` in it is refused with nothing written.
+- Permissions… on a folder with "Also everything inside" to 750 leaves a
+  script inside at 750 and a text file at 640.
+- A Markdown file with a mermaid flowchart shows the diagram in its preview.
+- Full Tab opens the file in a new tab; Two Pages shows pages 1 and 2.
 - In a row's menu, Rename… to a free name renames the item on the machine and
   in the tree; to a taken name refuses and changes nothing. Undo renames it
   back.

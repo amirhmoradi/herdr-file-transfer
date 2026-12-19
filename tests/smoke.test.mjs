@@ -41,7 +41,8 @@ const cx = {
   spawn(fn) { const p = Promise.resolve().then(() => fn(cx)); jobs.push(p); p.is_done = () => false; p.catch(e => { cx.errors.push(e); }); return p; },
   sleep: (ms = 0) => new Promise(r => setTimeout(r, ms)),
   timer: { every() { return { cancel() {} }; }, after(ms, fn) { const t = setTimeout(() => fn(cx), ms); return { cancel: () => clearTimeout(t) }; } },
-  focus_handle: handle,
+  // As Herdr: a focus handle made in a draw would be a new one every frame.
+  focus_handle: () => { if (cx.rendering) throw new Error("cx.focus_handle() cannot run during render"); return handle(); },
   bind_keys: (list) => { cx.bound.push(...list); return list.length; },
   write_to_clipboard: t => { clipboard = t; }, read_from_clipboard: () => clipboard,
   open_url() {}, errors: [], bound: [],
@@ -61,7 +62,7 @@ async function settle() {
 const { default: FileTransfer } = await import("../mods/file-transfer/main.js");
 const ops = await import("../mods/file-transfer/ops.js");
 const panel = new FileTransfer();
-const draw = () => panel.render(cx);
+const draw = () => { cx.rendering = true; try { return panel.render(cx); } finally { cx.rendering = false; } };
 const press = (id, o = {}) => {
   const row = find(draw(), id);
   assert.ok(row, `no element ${id}`);
@@ -283,5 +284,217 @@ test("unsaved text left by the version before the editor opens in it", async () 
   assert.equal(d.text, "a,b\n9,9\n");
   assert.equal(store.drafts.size, 0);
   assert.equal(readFileSync(join(dir, "data.csv"), "utf8"), "a,b\n1,2\n");
+  assert.deepEqual(cx.errors, []);
+});
+
+test("browsing: sizes, hidden files, Up and back, Show as Root, Calculate Size", async () => {
+  const { setShared } = await import("./host/herdr.mjs");
+  panel.showTree(cx);
+  setShared("file-transfer.settings", { show_sizes: true, hide_dotfiles: false });
+  panel.refresh(cx, true); await settle();
+  let tree = draw();
+  assert.ok(texts(find(tree, "file-plain.txt")).some(t => /^\d+ B$/.test(t)), "a file shows its size");
+  assert.ok(texts(tree).includes(".gitignore"));
+  setShared("file-transfer.settings", { show_sizes: true, hide_dotfiles: true });
+  assert.ok(!texts(draw()).includes(".gitignore"), "hidden files are hidden");
+  setShared("file-transfer.settings", { show_sizes: true, hide_dotfiles: false });
+
+  // Up one level: the parent is shown, with the old root open in it.
+  const parent = dir.replace(/\/[^/]+$/, ""), name = dir.split("/").pop();
+  find(draw(), "nav-up").handlers.on_click.at(-1)({}, cx);
+  await settle();
+  assert.equal(panel.root, parent);
+  assert.ok(panel.folders.has(name));
+  // Back to the terminal's folder.
+  find(draw(), "nav-home").handlers.on_click.at(-1)({}, cx);
+  await settle();
+  assert.equal(panel.root, dir);
+  assert.equal(find(draw(), "nav-home"), null);
+
+  // Show as Root, with a double click on a folder.
+  press("file-src", { clicks: 2 });
+  await settle();
+  assert.equal(panel.root, join(dir, "src"));
+  panel.goTo(dir, cx); await settle();
+
+  // Calculate Size on a folder.
+  await ask({ op: "size", root: dir, on: null, path: "src" });
+  for (let i = 0; i < 20 && !texts(find(draw(), "file-src")).some(t => t.startsWith("~")); i++) await settle();
+  assert.ok(texts(find(draw(), "file-src")).some(t => /^~\d+ B$/.test(t)), "the folder shows its size");
+  assert.deepEqual(cx.errors, []);
+});
+
+test("two trees: this computer below, copy between them, Copy, Cut and Paste, Select Files", async () => {
+  const { setShared } = await import("./host/herdr.mjs");
+  const other = mkdtempSync(join(tmpdir(), "ft-lower-"));
+  setShared("file-transfer.settings", { this_computer: true, this_computer_root: other, show_sizes: false });
+  draw(); await settle(); draw();
+  assert.ok(panel.lower, "the lower tree is made");
+  assert.equal(panel.lower.root, other);
+  assert.ok(find(draw(), "lower-head"));
+
+  // The row menu offers the other tree.
+  assert.equal(panel.otherTree().label, `Copy to ${other.split("/").pop()}`);
+  await ask({ op: "send", root: dir, on: null, paths: ["data.csv"] });
+  for (let i = 0; i < 10 && !existsSync(join(other, "data.csv")); i++) await settle();
+  assert.ok(existsSync(join(other, "data.csv")), "copied to the lower tree's folder");
+
+  // Copy to the clipboard, Paste into a folder: a copy; again: asks, Skip leaves it.
+  await ask({ op: "copy-clip", root: dir, on: null, paths: ["plain.txt"] });
+  await ask({ op: "paste-clip", root: dir, on: null, to: "src" });
+  for (let i = 0; i < 10 && !existsSync(join(dir, "src", "plain.txt")); i++) await settle();
+  assert.ok(existsSync(join(dir, "src", "plain.txt")));
+  await ask({ op: "paste-clip", root: dir, on: null, to: "src" });
+  assert.equal(panel.ask?.kind, "conflict");
+  panel.ask.choose("skip", cx); panel.ask = null;
+
+  // Cut and Paste: a move.
+  await ask({ op: "cut-clip", root: dir, on: null, paths: ["src/plain.txt"] });
+  await ask({ op: "paste-clip", root: other, on: null, to: "" });
+  for (let i = 0; i < 10 && existsSync(join(dir, "src", "plain.txt")); i++) await settle();
+  assert.ok(existsSync(join(other, "plain.txt")) && !existsSync(join(dir, "src", "plain.txt")), "moved");
+
+  // Select Files: a click selects, and the bar acts on what is selected.
+  await ask({ op: "select", root: dir, on: null });
+  assert.equal(panel.selecting, true);
+  press("file-data.csv"); press("file-notes.md");
+  assert.deepEqual([...panel.selection].sort(), ["data.csv", "notes.md"]);
+  assert.ok(texts(draw()).includes("2 selected"));
+  setShared("file-transfer.settings", { this_computer: false });
+  draw();
+  assert.equal(panel.lower, null);
+  rmSync(other, { recursive: true, force: true });
+  assert.deepEqual(cx.errors, []);
+});
+
+test("a Mermaid fence in Markdown is drawn as a picture", async () => {
+  const file = join(dir, "flow.md");
+  writeFileSync(file, "# Flow\n\n```mermaid\nflowchart LR\n  A[Here] --> B[There]\n```\n\nAfter.\n");
+  panel.editor.open({ path: file, on: null }, cx);
+  await settle();
+  panel.command("preview", cx);
+  for (let i = 0; i < 30; i++) {
+    draw(); await settle();
+    const d = panel.editor.docs.find(d => d.path === file);
+    if ([...(d.diagrams?.values() ?? [])].some(v => v.asset || v.error)) break;
+  }
+  const d = panel.editor.docs.find(d => d.path === file);
+  const state = [...d.diagrams.values()][0];
+  assert.equal(state.error, undefined, state.error);
+  assert.ok(existsSync(join(host.appHome, state.asset)), "the SVG is written");
+  assert.ok(readFileSync(join(host.appHome, state.asset), "utf8").startsWith("<svg"));
+  const blocks = d.markdownPreview.blocks.map(b => b.type);
+  assert.deepEqual(blocks, ["text", "mermaid", "text"]);
+  assert.ok(find(draw(), `fe-md-diagram-${d.n}-${d.markdownPreview.blocks[1].start}`), "the picture is drawn");
+  assert.deepEqual(cx.errors, []);
+});
+
+test("Full Tab opens the file in a tab of its own, which closes with its last file", async () => {
+  const file = join(dir, "flow.md");
+  host.runs.length = 0;
+  panel.fullTab(file, null, true);
+  const [cmd, args] = host.runs.at(-1);
+  assert.equal(cmd, "tab.new");
+  assert.deepEqual(args.props.viewer, { path: file, on: null, preview: true });
+  const saved = host.props;
+  host.props = args.props;
+  const viewer = new FileTransfer();
+  viewer.init(null, cx);
+  await settle();
+  const d = viewer.editor.docs.find(d => d.path === file);
+  assert.ok(d, "the file is open");
+  assert.equal(d.preview, true, "rendered");
+  cx.rendering = true; try { viewer.render(cx); } finally { cx.rendering = false; }
+  viewer.editor.command("close-all", cx);
+  await settle();
+  host.props = saved;
+  assert.deepEqual(host.runs.at(-1), ["tab.close", { id: "t1", confirmed: true }]);
+  assert.deepEqual(cx.errors, []);
+});
+
+test("a PDF shows two pages side by side, and fits its width", { skip: !["pdftoppm", "soffice"].every(t => { try { execFileSync("sh", ["-c", `command -v ${t}`]); return true; } catch { return false; } }) }, async () => {
+  writeFileSync(join(dir, "long.txt"), Array.from({ length: 160 }, (_, i) => `line ${i + 1}`).join("\n"));
+  execFileSync("soffice", ["--headless", "--convert-to", "pdf", "--outdir", dir, join(dir, "long.txt")], { stdio: "pipe", timeout: 90000 });
+  const file = join(dir, "long.pdf");
+  panel.showEditor(cx);
+  panel.editor.open({ path: file, on: null }, cx);
+  const doc = () => panel.editor.docs.find(d => d.path === file);
+  for (let i = 0; i < 40 && !doc()?.media?.pages; i++) { draw(); await settle(); }
+  const d = doc();
+  assert.ok(d.media.pages >= 3, `pages: ${d.media.pages}`);
+  d.side.mediaSize = { width: 900, height: 700 };
+  find(draw(), `fe-spread-${d.n}`).handlers.on_click.at(-1)({}, cx);
+  // A picture is a plain { image } item; elements have a kind.
+  const images = node => (node?.items ?? []).flatMap(i => i && typeof i === "object" && !i.kind && i.image ? [i.image] : images(i));
+  for (let i = 0; i < 40 && images(find(draw(), `fe-media-frame-${d.n}`)).length < 2; i++) await settle();
+  assert.equal(images(find(draw(), `fe-media-frame-${d.n}`)).length, 2, "two pages drawn");
+  assert.ok(texts(draw()).some(x => /^Pages 1–2 of \d+$/.test(x)));
+  find(draw(), `fe-spread-next-${d.n}`).handlers.on_click.at(-1)({}, cx);
+  for (let i = 0; i < 40 && d.media.page !== 3; i++) { draw(); await settle(); }
+  assert.ok(texts(draw()).some(x => /^Pages 3–4 of \d+$|^Page 3 of 3$/.test(x)), "the next two");
+  // Width: as wide as the pane.
+  d.spread = false;
+  panel.editor.command("zoom-width", cx);
+  assert.equal(d.mediaView.mode, "custom");
+  assert.ok(d.mediaView.alignTop);
+  assert.deepEqual(cx.errors, []);
+});
+
+test("tools: extract, permissions, Save a Copy, Edit in Terminal, settings", async () => {
+  const { setShared, shared } = await import("./host/herdr.mjs");
+  const { warnings, inside } = await import("../mods/file-transfer/perms.js");
+  panel.showTree(cx);
+  // Extract to "pkg/", then the same again is refused; Extract Here refuses names already there.
+  mkdirSync(join(dir, "pkgsrc", "pkg"), { recursive: true });
+  writeFileSync(join(dir, "pkgsrc", "pkg", "a.txt"), "a");
+  execFileSync("tar", ["-czf", join(dir, "pkg.tar.gz"), "-C", join(dir, "pkgsrc"), "pkg"]);
+  host.notes.length = 0;
+  await ask({ op: "extract", root: dir, on: null, path: "pkg.tar.gz", into: true });
+  for (let i = 0; i < 20 && !host.notes.some(n => /^Extracted|^Couldn't extract/.test(n.title)); i++) await settle();
+  assert.ok(existsSync(join(dir, "pkg", "pkg", "a.txt")), host.notes.map(n => n.title + " " + n.body).join(" | "));
+  host.notes.length = 0;
+  await ask({ op: "extract", root: dir, on: null, path: "pkg.tar.gz", into: true });
+  for (let i = 0; i < 20 && !host.notes.some(n => /^Couldn't extract/.test(n.title)); i++) await settle();
+  assert.ok(host.notes.some(n => /already there/.test(n.body ?? "")), "a taken name is refused");
+
+  // Permissions: chmod, and inside a folder X keeps scripts runnable.
+  writeFileSync(join(dir, "pkg", "run.sh"), "#!/bin/sh\n"); execFileSync("chmod", ["755", join(dir, "pkg", "run.sh")]);
+  await ask({ op: "chmod", root: dir, on: null, path: "pkg", mode: "750", recursive: true });
+  for (let i = 0; i < 20 && (execFileSync("stat", ["-c", "%a", join(dir, "pkg")]).toString().trim() !== "750"); i++) await settle();
+  assert.equal(execFileSync("stat", ["-c", "%a", join(dir, "pkg")]).toString().trim(), "750");
+  assert.equal(execFileSync("stat", ["-c", "%a", join(dir, "pkg", "run.sh")]).toString().trim(), "750", "a script stays runnable");
+  assert.equal(execFileSync("stat", ["-c", "%a", join(dir, "pkg", "pkg", "a.txt")]).toString().trim(), "640", "a file gets no Execute");
+  assert.equal(inside("750"), "u=rwX,g=rX,o=");
+  assert.ok(warnings(0o666, 0o644, { dir: false }).some(w => /Others can write/.test(w)));
+  assert.ok(warnings(0o044, 0o644, { dir: false }).some(w => /no longer be able to read/.test(w)));
+
+  // Save a Copy: beside the file, never over one.
+  const notes = join(dir, "notes.md");
+  panel.editor.open({ path: notes, on: null }, cx); await settle();
+  panel.command("save-copy", cx); await settle();
+  panel.command("save-copy", cx); await settle();
+  assert.ok(existsSync(join(dir, "notes copy.md")) && existsSync(join(dir, "notes copy 2.md")));
+  assert.equal(readFileSync(join(dir, "notes copy.md"), "utf8"), readFileSync(notes, "utf8"));
+
+  // Edit in Terminal: a terminal split under the terminal, on its machine.
+  host.runs.length = 0;
+  await ask({ op: "terminal-edit", root: dir, on: null, path: "notes.md" });
+  const [cmd, args] = host.runs.at(-1);
+  assert.equal(cmd, "pane.split");
+  assert.equal(args.argv.at(-1), notes);
+
+  // Settings: the dialog's switches write the shared settings.
+  host.props = { settings: true };
+  const settingsView = new FileTransfer(); settingsView.init(null, cx);
+  const before = Boolean(shared("file-transfer.settings")?.hide_dotfiles);
+  find(settingsView.render(cx), "set-hide_dotfiles").handlers.on_click.at(-1)({}, cx);
+  assert.equal(Boolean(shared("file-transfer.settings").hide_dotfiles), !before);
+  setShared("file-transfer.settings", { hide_dotfiles: false });
+  // The menu offers the new items.
+  host.props = { menu: { root: dir, on: null, path: "pkg.tar.gz", dir: false, transfer: true } };
+  const m = new FileTransfer(); m.init(null, cx); await settle();
+  const labels = texts(m.render(cx));
+  host.props = null;
+  for (const label of ["Extract Here", "Extract to “pkg/”", "Permissions…", "Edit in Terminal"]) assert.ok(labels.includes(label), label);
   assert.deepEqual(cx.errors, []);
 });

@@ -42,6 +42,7 @@ import * as mediaZoom from "./media-zoom.mjs";
 import { formatShortcut } from "./shortcut.js";
 import { scanMarkdownImages } from "./markdown-images.mjs";
 import { closeMedia, mediaFor, prepareMedia, retryMedia } from "./markdown-media.js";
+import { withDiagrams, drawDiagram, MOST_DIAGRAMS } from "./diagrams.js";
 
 // What a tab's menu (TabMenu, a popup: a short-lived copy of this mod) asks the editor to do.
 const TAB_ACTION = "file-transfer.tab-action";
@@ -563,13 +564,40 @@ export class FileEditor {
     let preview = d.markdownPreview;
     if (preview?.source !== d.text) {
       const links = edit.markdownLinks(d.text);
-      const blocks = d.text.includes("![") && app()?.platform !== "windows" ? scanMarkdownImages(links?.text ?? d.text) : null;
+      const pageText = links?.text ?? d.text;
+      const images = d.text.includes("![") && app()?.platform !== "windows" ? scanMarkdownImages(pageText) : null;
+      // Mermaid fences become blocks of their own, drawn as pictures (diagrams.js).
+      const blocks = withDiagrams(pageText, images);
       const paths = blocks?.filter(block => block.type === "image").map(block => block.path) ?? [];
       if (!paths.length && preview?.paths.length) closeMedia(d);
       preview = d.markdownPreview = { source: d.text, links, blocks, paths };
       this.indexPreviewMatches(d);
     }
     if (preview.paths.length) prepareMedia(d, preview.paths, cx, mode);
+    this.drawDiagrams(d, preview, cx);
+  }
+
+  // Draws the page's diagrams that are not drawn yet in this theme, one after another, and
+  // keeps them by their text on the file (`d.diagrams`: text -> { loading } | { asset, width,
+  // height } | { error }), so typing elsewhere doesn't draw them again.
+  drawDiagrams(d, preview, cx) {
+    const sources = (preview.blocks ?? []).filter(b => b.type === "mermaid").map(b => b.source);
+    if (!sources.length) return;
+    const t = theme(), colors = [t.background, t.foreground, t.dim, t.ansi4, t.muted, t.border].join("|");
+    if (d.diagramColors !== colors) { d.diagrams = new Map(); d.diagramColors = colors; }
+    const todo = [...new Set(sources)].filter(src => !d.diagrams.has(src));
+    if (!todo.length) return;
+    for (const [i, src] of todo.entries()) d.diagrams.set(src, i + d.diagrams.size >= MOST_DIAGRAMS ? { error: `More than ${MOST_DIAGRAMS} diagrams: this one is shown as text` } : { loading: true });
+    cx.spawn(async cx => {
+      for (const src of todo) {
+        if (!d.diagrams.get(src)?.loading) continue;
+        let done;
+        try { done = await drawDiagram(src, t); } catch (e) { done = { error: String(e?.message ?? e) }; }
+        if (d.diagramColors !== colors || !d.diagrams.has(src)) return;
+        d.diagrams.set(src, done);
+        cx.notify();
+      }
+    });
   }
 
   clearMarkdown(d, cx) {
@@ -1299,6 +1327,7 @@ export class FileEditor {
     }
     if (name === "reveal") return this.revealInFiles(d);
     if (name === "save") return this.save(d, cx);
+    if (name === "save-copy") return this.saveCopy(d, cx);
     if ((name === "find" || name === "replace") && d?.state) {
       if (d.preview && !d.markdown) this.unpreview(d, null, cx);
       return this.openFind(name === "replace");
@@ -1317,7 +1346,7 @@ export class FileEditor {
       return;
     }
     if (name === "refresh-preview" && d) return this.refreshPreview(d, cx, true);
-    if (["zoom-in", "zoom-out", "zoom-fit", "zoom-actual"].includes(name)) return this.zoomCommand(d, name);
+    if (["zoom-in", "zoom-out", "zoom-fit", "zoom-actual", "zoom-width"].includes(name)) return this.zoomCommand(d, name);
     if (name === "page-next" || name === "page-prev") return this.previewPage(d, name === "page-next" ? 1 : -1, cx);
     if (name === "find-next") return this.step(1);
     if (name === "find-prev") return this.step(-1);
@@ -1368,6 +1397,35 @@ export class FileEditor {
     this.apply(e, r);
   }
 
+  // Save a Copy: the text as it is now (saved or not) in a new file beside the file, named as
+  // Finder names a copy ("notes copy.md", "notes copy 2.md"), opened after. The file itself and
+  // its unsaved text stay as they are. A name already taken is never overwritten.
+  saveCopy(d, cx) {
+    const src = d?.of ?? d;
+    if (!src?.state) return notify({ title: "Only text can be saved as a copy here", level: "info" });
+    const text = src.state.value(), dir = src.path.slice(0, src.path.lastIndexOf("/"));
+    const dot = src.name.lastIndexOf("."), ext = dot > 0 ? src.name.slice(dot) : "";
+    // A copy of a copy is the next number, not "copy copy".
+    const own = dot > 0 ? src.name.slice(0, dot) : src.name, again = /^(.+) copy(?: (\d+))?$/.exec(own);
+    const stem = again ? again[1] : own, from = again ? Number(again[2] ?? 1) + 1 : 1;
+    cx.spawn(async cx => {
+      for (let n = from; n <= from + 50; n++) {
+        const name = `${stem} copy${n > 1 ? ` ${n}` : ""}${ext}`, path = `${dir}/${name}`;
+        try {
+          if (src.on) await remote.write(path, src.on, text, null); else await writeTextFile(path, text, null);
+        } catch (e) {
+          if (e instanceof remote.Stale || /stale|exist|match/i.test(String(e?.message ?? e))) continue;
+          return notify({ title: `Couldn't save a copy of “${src.name}”`, body: String(e?.message ?? e).slice(0, 300), level: "error" });
+        }
+        notify({ title: `Saved a copy of “${src.name}”`, body: `as “${name}”`, level: "success" });
+        this.host.refreshAll?.(cx);
+        this.open({ path, on: src.on }, cx);
+        return cx.notify();
+      }
+      notify({ title: "No free name for the copy", level: "error" });
+    });
+  }
+
   // What a tab's menu (TabMenu) left in shared state, for this editor.
   requests(cx) {
     if (shared(TAB_ACTION)?.editor !== this.editor) return;
@@ -1378,6 +1436,7 @@ export class FileEditor {
       setShared(TAB_ACTION, null);
       const d = this.docs.find(d => d.n === action.tab);
       if (HOST_ACTIONS.includes(action.name)) { const src = d?.of ?? d; if (src) this.host.fileAction?.(action.name, src.path, src.on, cx); }
+      else if (action.name === "save-copy") this.saveCopy(d, cx);
       else this.tabAction(action.name, d, cx);
       cx.notify();
     });
@@ -1388,7 +1447,7 @@ export class FileEditor {
   open(o, cx) {
     if (typeof o?.path !== "string") return;
     this.host.editorShown?.();
-    this.load({ path: o.path, on: o.on ?? null, select: o.select ?? null, temporary: o.temporary === true, aside: o.aside === true, keep: o.keep === true }, cx);
+    this.load({ path: o.path, on: o.on ?? null, select: o.select ?? null, temporary: o.temporary === true, aside: o.aside === true, keep: o.keep === true, preview: o.preview === true }, cx);
   }
 
   // Files and folders were renamed or moved (`moves`: [{ from, to }], absolute, on `on`): the
@@ -1517,6 +1576,7 @@ export class FileEditor {
     if (this.pageBeside(src)) items.push(["preview-aside", "Close Preview to the Side", true]);
     else if (src.markdown && src.state) items.push(["preview-aside", "Preview to the Side", true]);
     const relative = this.host.relative?.(src.path, src.on) ?? null;
+    items.push(["save-copy", "Save a Copy", Boolean(src.state)]);
     items.push(["copy-path", "Copy Path", true], ["copy-relative-path", "Copy Relative Path", Boolean(relative)]);
     items.push(["add-to-chat", "Add to Chat", true]);
     if (this.host.canTransfer?.()) items.push(["download", "Download…", true]);
@@ -1617,6 +1677,8 @@ export class FileEditor {
       "Open the saved HTML file and its project assets in your browser", does("open-browser")));
     if (d?.kind === "image" && d.media && !d.mediaError) out.push(this.button(t, `fe-reload-image-${k}`, "Reload",
       "Reload this image", cx => this.refreshPreview(d, cx, true), { off: Boolean(d.previewJob) }));
+    // The file in a Herdr tab of its own, as large as the window: a full screen preview.
+    if (d && !d.of && this.host.fullTab && !this.host.viewer) out.push(this.button(t, `fe-full-${k}`, "Full Tab", "Show it in a tab of its own, as large as the window", () => this.host.fullTab(d.path, d.on, Boolean(d.kind && (d.preview || previews.binary(d.kind))))));
     return out;
   }
 
@@ -1720,6 +1782,7 @@ export class FileEditor {
       })
       .children(blocks.map(block => {
         if (block.type === "text") return this.markdownText(t, d, tab, links, block).scrollable(false);
+        if (block.type === "mermaid") return this.diagram(t, d, tab, links, block);
         const media = mediaFor(d, block.path);
         const label = block.alt || block.path;
         const figure = div().id(`fe-md-figure-${tab.n}-${block.start}`).min_w(0).flex_none();
@@ -1733,6 +1796,21 @@ export class FileEditor {
         const height = width * media.displayHeight / media.displayWidth;
         return figure.child(image(media.asset).w(width).h(height)).tooltip(label);
       }));
+  }
+
+  // A Mermaid diagram of the page: its picture, as wide as the page allows; while it is drawn,
+  // or when it can't be, its text as a code block, with why under it.
+  diagram(t, d, tab, links, block) {
+    const state = d.diagrams?.get(block.source);
+    const box = div().id(`fe-md-diagram-${tab.n}-${block.start}`).min_w(0).flex_none();
+    if (state?.asset) {
+      const width = Math.min(tab.markdownWidth || 600, state.width);
+      return box.child(image(state.asset).w(width).h(width * state.height / state.width)).tooltip("Mermaid diagram");
+    }
+    const code = { type: "text", text: "```mermaid\n" + block.source + "\n```", start: block.start, end: block.end };
+    return v_flex().gap(4).min_w(0).flex_none()
+      .child(this.markdownText(t, d, tab, links, code).scrollable(false))
+      .child(div().text_size(11).text_color(state?.error ? t.ansi1 : t.dim).child(state?.error ?? "Drawing the diagram…"));
   }
 
   markdownText(t, d, tab, links, block) {
@@ -1885,6 +1963,8 @@ export class FileEditor {
     if (name === "zoom-in" && current.scale >= current.maxScale) return;
     let next;
     if (name === "zoom-fit") next = { mode: "fit" };
+    // As wide as the pane, from the top.
+    else if (name === "zoom-width") next = { mode: "custom", scale: Math.max(current.minScale, Math.min(current.maxScale, Math.max(1, current.vw - 24) / current.size.width)), panX: 0, panY: 0, alignTop: true };
     else if (name === "zoom-actual") {
       next = current.mode === "fit" && !current.panY ? { mode: "custom", scale: 1, panX: 0, panY: 0 } : mediaZoom.zoomAt(current, 1);
     } else next = mediaZoom.zoomAt(current, mediaZoom.stepScale(current, name === "zoom-in" ? 1 : -1));
@@ -1916,10 +1996,25 @@ export class FileEditor {
     const row = h_flex().min_w("100%").flex_none().gap(2).px(4).items_center().justify_center();
     if (d.media.pages) {
       const { page, pages } = d.media;
-      if (d.media.cache && pages > 1) row.child(this.button(t, `fe-thumbs-${d.n}`, "Pages", "Toggle page thumbnails", () => {
+      if (d.media.cache && pages > 1 && !d.spread) row.child(this.button(t, `fe-thumbs-${d.n}`, "Pages", "Toggle page thumbnails", () => {
         d.hideThumbs = !d.hideThumbs;
         d.thumbY = null;
       }, { on: !d.hideThumbs }));
+      // Two pages side by side, as a book opens: odd pages on the left.
+      if (d.media.cache && pages > 1) row.child(this.button(t, `fe-spread-${d.n}`, "Two Pages", "Show two pages side by side", () => {
+        d.spread = !d.spread;
+        d.mediaView = { mode: "fit" };
+        d.flowY = d.pendingScroll = null;
+      }, { on: Boolean(d.spread) }));
+      if (d.spread) {
+        const first = page % 2 ? page : page - 1, last = Math.min(pages, first + 1);
+        const label = first === last ? `Page ${first} of ${pages}` : `Pages ${first}–${last} of ${pages}`;
+        return h_flex().id(`fe-zoom-bar-${d.n}`).h(32).flex_none().min_w(0).overflow_x_scroll().items_center()
+          .border_b(1).border_color(t.border).bg(t.surface).text_size(12).text_color(t.muted).child(row
+            .child(this.button(t, `fe-spread-prev-${d.n}`, "‹", "Previous pages", cx => this.previewPage(d, first - 2 - page, cx), { off: Boolean(d.previewJob) || first <= 1 }))
+            .child(div().px(4).flex_none().whitespace_nowrap().child(label))
+            .child(this.button(t, `fe-spread-next-${d.n}`, "›", "Next pages", cx => this.previewPage(d, first + 2 - page, cx), { off: Boolean(d.previewJob) || last >= pages })));
+      }
       const label = current.vw < 420 ? `${page} / ${pages}` : `Page ${page} of ${pages}`;
       row.children(this.pageButtons(t, d, label, !d.previewJob && page > 1, !d.previewJob && page < pages))
         .child(div().w(1).h(14).mx(3).flex_none().bg(t.border));
@@ -1927,7 +2022,8 @@ export class FileEditor {
     row.child(button("out", "−", "Zoom out (-)", "zoom-out", { off: current.scale <= current.minScale }))
       .child(button("percent", labels.pct, labels.tip, "zoom-fit"))
       .child(button("in", "+", "Zoom in (+)", "zoom-in", { off: current.scale >= current.maxScale }))
-      .child(button("fit", "Fit", "Fit to pane (0)", "zoom-fit", { on: current.mode === "fit" }));
+      .child(button("fit", "Fit", "Fit to pane (0)", "zoom-fit", { on: current.mode === "fit" }))
+      .child(button("width", "Width", "As wide as the pane", "zoom-width", { on: current.mode === "custom" && Math.abs(current.width - (current.vw - 24)) < 1.5 }));
     if (labels.actual) row.child(button("actual", labels.actual, labels.actualTip, "zoom-actual", { on: labels.actualOn }));
     if (labels.resolution) row.child(div().ml(4).flex_none().text_size(11).text_color(t.dim).child(labels.resolution));
     return h_flex().id(`fe-zoom-bar-${d.n}`).h(32).flex_none().min_w(0).overflow_x_scroll().items_center()
@@ -2043,6 +2139,22 @@ export class FileEditor {
     });
   }
 
+  // Two pages side by side (Two Pages): the odd page and the one after it, each as large as half
+  // the pane allows.
+  spread(t, d, frame, cx) {
+    const m = d.media, first = m.page % 2 ? m.page : m.page - 1;
+    const pages = [first, first + 1].filter(n => n >= 1 && n <= m.pages);
+    this.requestPages(d, pages.filter(n => n !== m.page), cx);
+    const view = mediaViewport(d), each = Math.max(40, (view.width - 36) / 2), high = Math.max(40, view.height - 24);
+    return frame.child(h_flex().size_full().gap(12).items_center().justify_center().children(pages.map(n => {
+      const tile = n === m.page && m.asset ? m : m.cache.get(n);
+      if (!tile?.asset) return div().w(each).h(high * 0.8).flex_none().rounded(4).bg(t.surface)
+        .child(div().p(12).text_size(12).text_color(t.dim).child(tile?.failed ? "Page unavailable" : "Rendering…"));
+      const scale = Math.min(each / tile.width, high / tile.height);
+      return image(tile.asset).w(tile.width * scale).h(tile.height * scale).flex_none();
+    })));
+  }
+
   pageStrip(t, d, frame, current, cx) {
     const m = d.media, { page, pages } = m;
     const items = mediaZoom.visiblePages(d, mediaViewport(d), current);
@@ -2133,7 +2245,8 @@ export class FileEditor {
       const width = Math.min(1080, Math.max(20, mediaViewport(d).width - 26));
       const ratio = (media.displayHeight || media.height || 150) / (media.displayWidth || media.width || 300);
       body = frame.overflow_y_scrollbar().px(10).py(10).child(shown.w(width).h(width * ratio));
-    } else if (media.cache && media.pages > 1) body = this.pageStrip(t, d, frame, current, cx);
+    } else if (media.cache && media.pages > 1 && d.spread) body = this.spread(t, d, frame, cx);
+    else if (media.cache && media.pages > 1) body = this.pageStrip(t, d, frame, current, cx);
     else body = this.mediaFrame(d, frame, shown, current);
     return v_flex().flex_1().min_h(0)
       .when(!isHtml, el => el.child(this.zoomBar(t, d, current)))

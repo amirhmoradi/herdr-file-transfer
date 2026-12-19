@@ -27,7 +27,7 @@
 // mods of Herdr Power Tools. Apache-2.0: see NOTICE.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, agents, run, exec, hc, watchFolder, theme, settings, window, home, appHome, pickFiles, pickFolder, notify, props, shared, checking, nextCommand, openOverlay } from "herdr";
+import { spaces, panes, focused, agents, run, exec, hc, watchFolder, theme, settings, window, home, appHome, pickFiles, pickFolder, notify, props, shared, setShared, checking, nextCommand, openOverlay } from "herdr";
 import Menu, { any } from "./menu.js";
 import Naming from "./naming.js";
 import Confirm, { askToDelete } from "./confirm.js";
@@ -38,6 +38,12 @@ import * as keys from "./keys.js";
 import { formatShortcut } from "./shortcut.js";
 import { sh } from "./sh.js";
 import { FileEditor, TabMenu } from "./editor.js";
+import Permissions, { askPermissions, CHMOD, inside } from "./perms.js";
+import Settings, { openSettings } from "./settings.js";
+import { EXTRACT, archiveOf } from "./archives.js";
+import { openIn } from "./editors.js";
+import { prefs, setPrefs } from "./prefs.js";
+import { shownRoot, setRoot, upOf, carryFolders, headerPath, frontTruncate, isHidden, SIZE_SCRIPT, parseSizeOutput, formatBytes } from "./browse.js";
 
 // The folder this mod is installed as: mods/<MOD>/. Change it in keys.js if you rename the folder.
 const MOD = keys.MOD;
@@ -63,6 +69,22 @@ const HEAD = 43;
 // How long the last change can be taken back.
 const UNDO_FOR = 5 * 60000;
 const NONE = new Set();
+
+// Copies or moves (`$1`: copy or move) items into a folder (`$2`) on one machine. `$3` 1: what is
+// there under the same name is replaced; 0: such items are skipped. Exit 4: a folder into itself.
+const PLACE = `mode=$1 dest=$2 repl=$3; shift 3
+for p; do
+  case "$dest/" in "$p"/*) echo "A folder can't go into itself" >&2; exit 4 ;; esac
+  t=$dest/\${p##*/}
+  [ "$p" = "$t" ] && continue
+  if [ -e "$t" ] || [ -L "$t" ]; then [ "$repl" = 1 ] || continue; rm -rf -- "$t" || exit 1; fi
+  if [ "$mode" = move ]; then mv -- "$p" "$t" || exit 1; else cp -Rp -- "$p" "$t" || exit 1; fi
+done`;
+// Removes what was cut, once its copy is in place.
+const REMOVE = 'rm -rf -- "$@"';
+// The panel's own clipboard (Copy, Cut): { op: "copy" | "cut", on, paths (absolute), at }. In
+// shared state, so the menu sees it too.
+const CLIP = "file-transfer.clip";
 
 // The names already taken in a folder, here (on: null) or on a machine.
 async function existing(dir, names, on) {
@@ -122,19 +144,30 @@ function terminalFolder(space, tab) {
   const all = panes().filter(p => p.terminal && p.cwd), tabs = new Set((space?.tabs ?? []).map(t => t.id));
   return (all.find(p => p.tab === tab) ?? all.find(p => tabs.has(p.tab)))?.cwd ?? null;
 }
-function location() {
+function terminalLocation() {
   const space = spaces().find(s => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
   if (pane?.mod && held.has(pane.tab)) return held.get(pane.tab);
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  const at = { cwd: pane?.cwd || f?.cwd || terminalFolder(space, pane?.tab ?? f?.tab) || space?.folder, on, space: space?.id };
+  // `terminal`: whose folder it is, the key of a folder shown instead (Up, Show as Root).
+  const terminal = pane && !pane.mod ? pane.pane : f?.terminal ? `terminal:${f.terminal}` : null;
+  const at = { cwd: pane?.cwd || f?.cwd || terminalFolder(space, pane?.tab ?? f?.tab) || space?.folder, on, space: space?.id, terminal };
   if (pane && !pane.mod) held.set(pane.tab, at);
   return at;
 }
-const key = () => JSON.stringify(location());
+// Folders shown instead of a terminal's own (Up, Go to /, Show as Root), by terminal: they outlive
+// a reload of this file. browse.js says how.
+const nav = globalThis[Symbol.for("file-transfer.nav.v1")] ??= new Map();
+// Where the tree is: the terminal's folder (`home`), or the one shown instead of it (`cwd`).
+function location() {
+  const at = terminalLocation();
+  const cwd = at.cwd ? shownRoot(nav, at.terminal, at) : at.cwd;
+  return { ...at, cwd, home: at.cwd };
+}
 const PER_FOLDER = 500, TOTAL = 5000;
 
-async function directory(path, on) {
+// A folder's entries: { name, dir, gitMarker, size } (size: bytes of a file, with `sizes`).
+async function directory(path, on, sizes = false) {
   const windowsDirectory = async () => {
     // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
     // Links keep directory attributes even when dangling; check their target.
@@ -144,7 +177,7 @@ async function directory(path, on) {
       & { param($p)
         @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object {
           $dir = $_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))
-          @{ name=$_.Name; dir=$dir; gitMarker=($dir -and (Test-Path -LiteralPath (Join-Path $_.FullName '.git'))) }
+          @{ name=$_.Name; dir=$dir; gitMarker=($dir -and (Test-Path -LiteralPath (Join-Path $_.FullName '.git'))); size=$(if ($dir) { $null } else { $_.Length }) }
         }) | ConvertTo-Json -Compress
       } '${path.replace(/['‘’‚‛]/g, "$&$&")}'`;
     const r = await exec("powershell", ["-NoProfile", "-Command", script], { on });
@@ -154,6 +187,7 @@ async function directory(path, on) {
   };
   if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsDirectory();
   const script = `n=0
+    if [ "$2" = 1 ]; then if stat -c%s / >/dev/null 2>&1; then sf=-c%s; else sf=-f%z; fi; fi
     for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do
       [ -e "$p" ] || [ -L "$p" ] || continue
       name=\${p##*/}
@@ -163,19 +197,21 @@ async function directory(path, on) {
         kind=d
         if [ -d "$p/.git" ] || [ -f "$p/.git" ]; then kind=g; fi
       fi
-      printf "%s\\0%s\\0" "$kind" "$name"
+      s=
+      if [ "$kind" = f ] && [ -n "$sf" ]; then s=$(stat -L "$sf" -- "$p" 2>/dev/null); fi
+      printf "%s\\0%s\\0%s\\0" "$kind" "$name" "$s"
       n=$((n+1)); [ "$n" -gt 500 ] && break
     done
     test -d "$1"`;
   let r;
-  try { r = await sh(["-c", script, "files", path], { on }); }
+  try { r = await sh(["-c", script, "files", path, sizes ? "1" : "0"], { on }); }
   catch (e) {
     if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectory();
     throw e;
   }
   if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
   const fields = r.stdout.split("\0"), out = [];
-  for (let i = 0; i + 1 < fields.length; i += 2) out.push({ name: fields[i + 1], dir: fields[i] !== "f", gitMarker: fields[i] === "g" });
+  for (let i = 0; i + 2 < fields.length; i += 3) out.push({ name: fields[i + 1], dir: fields[i] !== "f", gitMarker: fields[i] === "g", size: fields[i + 2] === "" ? null : Number(fields[i + 2]) });
   return out;
 }
 
@@ -261,11 +297,75 @@ export default class FileTransfer extends View {
     // Opened by itself as a popup or a dialog: the menu, the name prompt, the delete question,
     // a tab's menu.
     const p = props();
-    const Other = p?.menu ? Menu : p?.naming ? Naming : p?.confirm ? Confirm : p?.tabMenu ? TabMenu : null;
+    const Other = p?.menu ? Menu : p?.naming ? Naming : p?.confirm ? Confirm : p?.tabMenu ? TabMenu : p?.perms ? Permissions : p?.settings ? Settings : null;
     if (Other) {
       this.other = new Other();
       this.other.init(cx);
       return;
+    }
+    if (p?.viewer) return this.initViewer(cx, p.viewer);
+    this.initTree(cx);
+    this.ask = null; // the question above the transfers: replace what is there?
+    this.width = 368;
+    // The editor, drawn in the tree's place while `editing`.
+    this.editing = false;
+    this.editor = new FileEditor();
+    this.editor.init(this, cx);
+    this.adoptDrafts(cx);
+    this.refresh(cx);
+    // Background work: not in a check, which would leave the timers and the loop stranded.
+    if (checking()) return;
+    keys.bind(cx);
+    cx.timer.every(500, cx => { this.refreshIfDue(cx); this.lower?.refreshIfDue(cx); });
+    cx.timer.every(1000, cx => this.poll(cx));
+    cx.spawn(async cx => {
+      for (;;) {
+        const command = await nextCommand();
+        this.command(command, cx);
+        cx.notify();
+      }
+    });
+  }
+
+  // A file in a Herdr tab of its own (Full Tab): only the editor, as large as the window, opened
+  // with props { viewer: { path, on, preview } }. Its last file closed, the tab goes.
+  initViewer(cx, v) {
+    this.viewer = v;
+    this.tab = focused()?.tab ?? null;
+    this.handle = cx.focus_handle();
+    this.editing = true;
+    this.width = 900;
+    this.ask = null;
+    this.editor = new FileEditor();
+    this.editor.init(this, cx);
+    if (!this.editor.docs.some(d => d.path === v.path && (d.on ?? null) === (v.on ?? null)))
+      this.editor.open({ path: v.path, on: v.on ?? null, preview: v.preview === true }, cx);
+    if (checking()) return;
+    keys.bind(cx);
+    cx.spawn(async cx => {
+      for (;;) {
+        const command = await nextCommand();
+        this.editor.command(command, cx);
+        cx.notify();
+      }
+    });
+  }
+
+  // Opens a file in a tab of its own (the viewer above), `preview`: rendered.
+  fullTab(path, on, preview) {
+    run("tab.new", { name: ops.base(path), mod: MOD, props: { viewer: { path, on: on ?? null, preview } } });
+  }
+
+  // The tree's own state. The panel's tree follows the terminal; the one of this computer under
+  // it (`lower`, the same class) is fixed to a folder here: `local` { root, start }, and `host`,
+  // the panel, whose editor, transfers and questions it uses.
+  initTree(cx, host = null, local = null) {
+    this.host = host;
+    this.local = local;
+    if (host) {
+      this.editor = host.editor;
+      Object.defineProperty(this, "ask", { get: () => host.ask, set: v => { host.ask = v; } });
+      Object.defineProperty(this, "width", { get: () => host.width });
     }
     this.handle = cx.focus_handle();
     this.scroll = ScrollHandle.new();
@@ -288,27 +388,19 @@ export default class FileTransfer extends View {
     // and where a range begins. Empty: the keyboard's row (`cursor`) is the one acted on.
     this.selection = new Set();
     this.anchor = null;
-    this.ask = null; // the question above the transfers: replace what is there?
-    this.width = 368;
-    // The editor, drawn in the tree's place while `editing`.
-    this.editing = false;
-    this.editor = new FileEditor();
-    this.editor.init(this, cx);
-    this.adoptDrafts(cx);
-    this.refresh(cx);
-    // Background work: not in a check, which would leave the timers and the loop stranded.
-    if (checking()) return;
-    keys.bind(cx);
-    cx.timer.every(500, cx => this.refreshIfDue(cx));
-    cx.timer.every(1000, cx => this.poll(cx));
-    cx.spawn(async cx => {
-      for (;;) {
-        const command = await nextCommand();
-        this.command(command, cx);
-        cx.notify();
-      }
-    });
+    this.selecting = false; // Select Files: a checkbox on every row, and a click selects
+    this.sizes = new Map(); // Calculate Size: `${on}\n${path}` -> { state, bytes?, incomplete? }
   }
+
+  // Where this tree is: { cwd (the folder shown), on, home (the folder Back goes to), terminal }.
+  loc() {
+    if (!this.local) return location();
+    return { cwd: this.local.root, on: null, home: this.local.start, space: null, terminal: null };
+  }
+  locKey() { return JSON.stringify(this.loc()); }
+
+  // The panel (for the lower tree, its host).
+  get panel() { return this.host ?? this; }
 
   // Versions before the editor kept unsaved text in memory only (`store().drafts`, JSON
   // [machine, path] -> { text, original }). What is still there opens in the editor, unsaved,
@@ -334,12 +426,15 @@ export default class FileTransfer extends View {
 
   // A key command (keys.js, or keys.json's section mod:file-transfer).
   command(name, cx) {
-    if (name === "undo") return this.undo(cx);
+    // The tree's commands go to the tree with the keyboard.
+    const tree = this.lower?.handle.is_focused() ? this.lower : this;
+    if (name === "undo") return tree.undo(cx);
     if (name === "files") return this.showTree(cx);
+    if (name === "settings") return openSettings();
     if (name === "copy-path" || name === "copy-relative-path") {
-      if (!this.editing) return this.copySelected(cx, name === "copy-relative-path");
+      if (!this.editing) return tree.copySelected(cx, name === "copy-relative-path");
     }
-    if (name === "delete") return this.editing ? undefined : this.removeSelected(cx);
+    if (name === "delete") return this.editing ? undefined : tree.removeSelected(cx);
     if (name === "focus") return this.editing ? this.editor.focus() : this.handle.focus();
     if (!this.editing) {
       // From the tree, the editor's commands that make sense without a file shown go to it.
@@ -355,6 +450,7 @@ export default class FileTransfer extends View {
   editorShown() { this.editing = true; }
 
   editorClosed() {
+    if (this.viewer) { if (this.tab) run("tab.close", { id: this.tab, confirmed: true }); return; }
     this.editing = false;
     this.handle?.focus();
   }
@@ -550,7 +646,10 @@ export default class FileTransfer extends View {
     }
     if (job.state !== "failed") exec("sh", [script(), "clean", job.dirOf]).catch(() => {});
     // An upload changed the tree; a machine's folder has no watch to say so.
-    if (up && this.context) this.refresh(cx, true);
+    if (this.context) this.refreshAll(cx);
+    // What was to follow (the second half of a copy between two machines, removing what was cut).
+    if (rc === "0" && typeof job.then === "function") job.then(cx);
+    else if (rc !== "0" && typeof job.failed === "function") job.failed(cx);
   }
 
   cancel(job, cx) {
@@ -568,6 +667,89 @@ export default class FileTransfer extends View {
 
   // transfer.sh needs sh, tar and friends on this computer.
   canTransfer() { return window()?.platform !== "windows"; }
+
+  // ---- copy and move between folders, trees and machines -------------------
+
+  // Copies (or with `cut`, moves) `srcs` (absolute, on `srcOn`) into the folder `dest` (absolute,
+  // on `destOn`): on one machine with cp or mv; between this computer and a machine as an upload
+  // or a download; between two machines through this computer (a download into a folder of its
+  // own, then an upload from there). What is cut goes only once the copy is in place. Names
+  // already at the destination are asked about first: Replace or Skip Those.
+  transfer(srcs, srcOn, dest, destOn, cx, { cut = false } = {}) {
+    srcOn = srcOn ?? null; destOn = destOn ?? null;
+    if (!srcs?.length || !dest) return;
+    if (srcOn !== destOn && !this.canTransfer()) return notify({ title: "Transfers need macOS or Linux here", level: "warning" });
+    const names = srcs.map(p => ops.base(p)), where = ops.base(dest) || dest;
+    if (new Set(names).size !== names.length) return notify({ title: "Two of the items have the same name", body: "Copy them in two goes", level: "error" });
+    // Copied into the folder it is in: a duplicate, named as Finder names it.
+    if (!cut && srcOn === destOn && srcs.every(p => ops.parent(p) === dest.replace(/\/+$/, ""))) {
+      cx.spawn(async cx => {
+        for (const name of names) {
+          const r = await ops.perform({ op: "copy", root: dest, on: destOn, from: name, dir: false });
+          if (r.error) notify({ title: `Couldn't duplicate “${name}”`, body: r.error, level: "error" });
+        }
+        this.refreshAll(cx);
+        cx.notify();
+      });
+      return;
+    }
+    const go = (mode, cx) => {
+      const keep = mode === "skip" ? srcs.filter((_, i) => !this.taken?.has(names[i])) : srcs;
+      if (!keep.length) return;
+      const label = keep.length === 1 ? ops.base(keep[0]) : `${keep.length} items`;
+      const removeCut = cx => cut && exec("sh", ["-c", REMOVE, "file-transfer", ...keep], { on: srcOn, timeout: 600000 })
+        .then(r => { if (r.code !== 0) notify({ title: `Couldn't remove what was cut`, body: r.stderr.trim(), level: "error" }); this.refreshAll(cx); cx.notify(); });
+      if (srcOn === destOn) {
+        cx.spawn(async cx => {
+          const r = await exec("sh", ["-c", PLACE, "file-transfer", cut ? "move" : "copy", dest, mode === "replace" ? "1" : "0", ...keep], { on: destOn, timeout: 600000 }).catch(e => ({ code: 1, stderr: String(e) }));
+          if (r.code !== 0) notify({ title: cut ? "Couldn't move it" : "Couldn't copy it", body: r.stderr.trim() || `Exit code ${r.code}`, level: "error" });
+          else notify({ title: `${cut ? "Moved" : "Copied"} ${label}`, body: `to ${where}` });
+          if (r.code === 0 && cut) this.editor.moved(keep.map(p => ({ from: p, to: `${dest.replace(/\/+$/, "")}/${ops.base(p)}` })), srcOn, cx);
+          this.refreshAll(cx);
+          cx.notify();
+        });
+      } else if (srcOn === null) {
+        this.start({ dir: "up", on: destOn, dest, srcs: keep, label, where, then: removeCut }, cx);
+      } else if (destOn === null) {
+        this.start({ dir: "down", on: srcOn, dest, srcs: keep, label, where, then: removeCut }, cx);
+      } else {
+        // Machine to machine: through a folder of this computer's, removed after.
+        const relay = `${home()}/.cache/herdr-file-transfer/relay/${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const drop = () => exec("rm", ["-rf", "--", relay]).catch(() => {});
+        cx.spawn(async cx => {
+          await exec("mkdir", ["-p", relay]);
+          this.start({
+            dir: "down", on: srcOn, dest: relay, srcs: keep, label, where: `${where} (through this computer)`, failed: drop,
+            then: cx => this.start({ dir: "up", on: destOn, dest, srcs: keep.map(p => `${relay}/${ops.base(p)}`), label, where, failed: drop, then: cx => { drop(); removeCut(cx); } }, cx),
+          }, cx);
+        });
+      }
+    };
+    cx.spawn(async cx => {
+      try {
+        const taken = await existing(dest, names, destOn);
+        this.taken = new Set(taken);
+        if (!taken.length) return go("replace", cx);
+        this.ask = { kind: "conflict", choose: go,
+          text: `${taken.length === 1 ? `“${taken[0]}” is` : `${taken.length} of the items are`} already in ${where}. Replace, or skip ${taken.length === 1 ? "it" : "those"}?` };
+      } catch (e) { notify({ title: "Couldn't look into the destination", body: String(e?.message ?? e), level: "error" }); }
+      cx.notify();
+    });
+  }
+
+  // Copy and Cut: onto the panel's own clipboard, for Paste in any folder of either tree.
+  setClip(op, on, paths) {
+    setShared(CLIP, { op, on: on ?? null, paths, at: Date.now() });
+    notify({ title: `${op === "cut" ? "Cut" : "Copied"} ${paths.length === 1 ? `“${ops.base(paths[0])}”` : `${paths.length} items`}`, body: "Paste them in a folder of either tree" });
+  }
+
+  // Paste: what Copy or Cut took, into the folder `dest` (absolute) on `on`.
+  pasteClip(dest, on, cx) {
+    const c = shared(CLIP);
+    if (!c?.paths?.length) return notify({ title: "Nothing to paste", body: "Copy or Cut something first" });
+    this.transfer(c.paths, c.on, dest, on, cx, { cut: c.op === "cut" });
+    if (c.op === "cut") setShared(CLIP, null);
+  }
 
   // ---- the agent's chat ----------------------------------------------------
 
@@ -608,12 +790,20 @@ export default class FileTransfer extends View {
     if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
     if (!active || this.loading) return;
     const now = Date.now();
-    if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt) this.refresh(cx);
+    // A machine's folder is not looked at again on a timer unless the setting says so: nothing
+    // runs there while the person only looks. Refresh, the panel's own changes and coming back to
+    // the window read it again.
+    const poll = now >= context.pollAt && (!context.on || prefs().poll_machines);
+    if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || poll) this.refresh(cx);
   }
 
   // Watches the folder shown (here only), for as long as it is shown.
   watchRoot(root, context, cx) {
     if (context.on || context.watch?.root === root) return;
+    // Not / or a folder above the home folder (Up can get there): a watch of it would wake for
+    // every change on the disk. Such a folder is polled.
+    const h = home()?.replace(/\/+$/, ""), r = root.replace(/\/+$/, "");
+    if (!r || (h && (h === r || h.startsWith(r + "/")) && r !== h)) return;
     context.watch?.pending?.cancel();
     const watch = { root };
     context.watch = watch;
@@ -635,13 +825,15 @@ export default class FileTransfer extends View {
   }
 
   current(context) {
-    return this.context === context && key() === context.key;
+    return this.context === context && this.locKey() === context.key;
   }
 
   async loadFolder(path, context) {
     const { on, cwd: root } = context;
     const cwd = path ? ops.under(root, path) : root;
-    const entries = await directory(cwd, on);
+    const sizes = prefs().show_sizes;
+    const entries = await directory(cwd, on, sizes);
+    if (!path) this.listedSizes = sizes;
     for (const entry of entries) {
       if (!entry.gitMarker) continue;
       if (!this.current(context) || (path && !this.folders.has(path))) return;
@@ -661,7 +853,7 @@ export default class FileTransfer extends View {
   // `force`: this panel just changed a file. The scan is then made after the change, also while
   // the window isn't active.
   refresh(cx, force = false) {
-    const { cwd, on } = location(), next = key();
+    const { cwd, on } = this.loc(), next = this.locKey();
     const visiting = next !== this.context?.key;
     if (visiting) {
       if (this.context) {
@@ -678,6 +870,7 @@ export default class FileTransfer extends View {
       this.last = null;
       this.selection = new Set(); this.anchor = null;
       this.loading = false; this.again = false;
+      this.sizes = new Map();
       if (this.ask?.kind !== "replace") this.ask = null;
       // A Ctrl-click also moves the focus: the folder it asked for is revealed once shown.
       if (this.want && Date.now() < this.want.until) this.applyWant(cx);
@@ -757,6 +950,14 @@ export default class FileTransfer extends View {
     });
   }
 
+  // The other tree shown in the panel, as the menu names it: { label, local }, or null.
+  otherTree() {
+    const other = this.local ? this.host : this.lower;
+    if (!other?.root) return null;
+    if (this.local) return { label: other.on ? `Upload to ${other.on}` : `Copy to ${ops.base(other.root) || "/"}`, local: false };
+    return { label: this.on ? "Download to This Computer" : `Copy to ${ops.base(other.root) || "/"}`, local: true };
+  }
+
   // The menu is this mod again, as a popup (menu.js). No entry means the folder shown.
   menu(entry) {
     if (!this.root) return;
@@ -765,6 +966,9 @@ export default class FileTransfer extends View {
       root: this.root, on: this.on, path: entry?.path ?? null, dir: Boolean(entry?.dir),
       project, repo: this.top, tab: focused()?.tab ?? null, diff: entry?.diff ?? null, history: entry?.history ?? null,
       transfer: this.canTransfer(),
+      // The other tree, for Download to This Computer and Upload to <machine>.
+      other: this.otherTree(),
+      selecting: this.selecting,
       // Several selected: all of them (Copy Path), and the outermost (the Trash, Copy).
       ...(entry?.paths ? { paths: entry.paths, selection: entry.selection } : {}),
     };
@@ -786,6 +990,23 @@ export default class FileTransfer extends View {
       if (r.op === "download") return this.download(abs, r.on, cx);
       return this.addToChat(abs, r.on, cx);
     }
+    // Between the trees, and the panel's own clipboard.
+    const abs = p => p ? ops.under(r.root, p) : r.root.replace(/\/+$/, "") || "/";
+    if (r.op === "send") {
+      const other = this.local ? this.host : this.lower;
+      if (other?.root) this.panel.transfer((r.paths ?? []).map(abs), r.on, other.root, other.on, cx);
+      return;
+    }
+    if (r.op === "copy-clip" || r.op === "cut-clip") return this.panel.setClip(r.op === "cut-clip" ? "cut" : "copy", r.on, (r.paths ?? []).map(abs));
+    if (r.op === "paste-clip") return this.panel.pasteClip(abs(r.to ?? ""), r.on, cx);
+    if (r.op === "select") { this.selecting = !this.selecting; if (!this.selecting) this.selection = new Set(); return cx.notify(); }
+    if (r.op === "extract") return this.extract(abs(r.path), r.on ?? null, r.into, cx);
+    if (r.op === "chmod") return this.chmod(abs(r.path), r.on ?? null, r.mode, r.recursive, cx);
+    if (r.op === "perms") return askPermissions(r.root, r.on ?? null, r.path, r.dir);
+    if (r.op === "editor") return this.panel.openInEditor(r.id, abs(r.path), r.on ?? null, cx);
+    if (r.op === "terminal-edit") return this.panel.editInTerminal(abs(r.path), r.on ?? null);
+    if (r.op === "root") return this.goTo(r.path ? ops.under(r.root, r.path) : r.root, cx);
+    if (r.op === "size") return this.calcSize(r.path ? ops.under(r.root, r.path) : r.root, r.on ?? null, cx);
     if (r.op === "paste") return this.bring(r, cx);
     // These change no file: the tree, and what undo takes back, stay as they are.
     const quiet = r.op === "open" || r.op === "clip";
@@ -844,8 +1065,14 @@ export default class FileTransfer extends View {
       if (first.op === "make" && !first.dir && first.root === this.root && (first.on ?? null) === (this.on ?? null)) this.open(first.to, false, cx);
       this.report(done.map(d => d.step), turn === this.turn && Boolean(this.last));
     }
-    this.refresh(cx, true);
+    this.panel.refreshAll(cx);
     cx.notify();
+  }
+
+  // Both trees read their folders again: after a change, which either may show.
+  refreshAll(cx) {
+    this.refresh(cx, true);
+    this.lower?.refresh(cx, true);
   }
 
   // Says what a change did (`done`: the steps that worked, all of one kind). A drop and the Trash
@@ -1015,7 +1242,8 @@ export default class FileTransfer extends View {
   // several selected it keeps them, for a drag of all of them. Either way the press begins a
   // drag (see `release()`).
   press(e, path, entry, cx) {
-    const m = e.modifiers ?? {}, flip = secondary(m), extend = Boolean(m.shift) && !flip;
+    // In Select Files a plain click selects too.
+    const m = e.modifiers ?? {}, flip = secondary(m) || (this.selecting && !m.shift), extend = Boolean(m.shift) && !flip;
     const sel = this.selection ?? NONE;
     this.scrollTo = null;
     this.handle.focus();
@@ -1025,7 +1253,8 @@ export default class FileTransfer extends View {
       // A range begins at the anchor while something is selected, else at the keyboard's row.
       const from = sel.size && this.tree.includes(this.anchor) ? this.anchor : this.tree.includes(this.cursor) ? this.cursor : null;
       if (extend) { this.selection = range(this.tree, from, path); this.anchor = from ?? path; }
-      else { this.selection = toggle(sel, path, from); this.anchor = path; }
+      // In Select Files only what is clicked is selected; a Cmd-click also takes the keyboard's row.
+      else { this.selection = toggle(sel, path, this.selecting ? null : from); this.anchor = path; }
       this.cursor = path;
       this.drag = this.selection.has(path) ? { ...this.grab(path, entry), ...at, select: true } : null;
     } else {
@@ -1065,7 +1294,8 @@ export default class FileTransfer extends View {
     if (d && o) this.drop(d, o.dir, cx);
     else if (d && !d.moving && d.path === path && !d.select) {
       this.selection = new Set();
-      if (d.dir) this.toggle(path, cx);
+      // A double click on a folder shows it as the root.
+      if (d.dir) clickCount >= 2 ? this.goTo(ops.under(this.root, path), cx) : this.toggle(path, cx);
       else this.open(path, clickCount === 1, cx, alt);
     }
     cx.notify();
@@ -1092,6 +1322,106 @@ export default class FileTransfer extends View {
       // The panel went on to another folder meanwhile: the drop was for the one it showed.
       if (this.context !== context) return;
       go(listing, cx);
+      cx.notify();
+    });
+  }
+
+  // Shows `root` (absolute, on the machine shown) in place of the terminal's folder: Up, Go to /,
+  // Show as Root. The terminal's own folder ends that. Open folders that are still in sight stay
+  // open, and the old root opens under the new one.
+  goTo(root, cx) {
+    if (!root || this.root === root) return;
+    const folders = carryFolders(this.folders, this.root, root);
+    if (this.local) this.local.root = root;
+    else {
+      const at = terminalLocation();
+      if (!at.cwd) return;
+      if (!setRoot(nav, at.terminal, at, root)) return notify({ title: "Can't show another folder here", body: "Focus a terminal first", level: "warning" });
+    }
+    this.saved.set(this.locKey(), { folders });
+    this.panel.editing = false;
+    this.handle.focus();
+    this.refresh(cx);
+    cx.notify();
+  }
+
+  // Extract Here (`into` false) or Extract to "name/" (archives.js), where the archive is.
+  extract(path, on, into, cx) {
+    const a = archiveOf(ops.base(path));
+    if (!a) return;
+    const name = a.stem;
+    notify({ title: `Extracting “${ops.base(path)}”…` });
+    cx.spawn(async cx => {
+      const r = await exec("sh", ["-c", EXTRACT, "extract", path, a.kind, into ? "into" : "here", name], { on, timeout: 600000 }).catch(e => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+      const placed = r.stdout.split("\n").filter(Boolean), warning = r.stderr.split("\n").find(l => l.startsWith("Warning:"));
+      if (r.code !== 0) notify({ title: `Couldn't extract “${ops.base(path)}”`, body: r.stderr.split("\n").filter(l => l && !l.startsWith("Warning:")).slice(0, 2).join(" ") || `Exit code ${r.code}`, level: "error" });
+      else notify({ title: `Extracted “${ops.base(path)}”`, body: [placed.length === 1 ? `to ${placed[0]}` : `${placed.length} items`, warning].filter(Boolean).join(" · "), level: warning ? "warning" : "success" });
+      // What came out shows: Extract to's folder opens.
+      if (r.code === 0 && into && placed[0] && this.root && (on ?? null) === (this.on ?? null)) {
+        const rel = this.relative(`${ops.parent(path)}/${placed[0]}`, on);
+        if (rel) this.folders.add(rel);
+      }
+      this.panel.refreshAll(cx);
+      cx.notify();
+    });
+  }
+
+  // Permissions…' Apply: the mode on the path, and with `recursive` on what is inside it.
+  chmod(path, on, mode, recursive, cx) {
+    cx.spawn(async cx => {
+      const r = await exec("sh", ["-c", CHMOD, "chmod", mode, path, recursive ? inside(mode) : ""], { on, timeout: 600000 }).catch(e => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (r.code !== 0) notify({ title: `Couldn't change the permissions of “${ops.base(path)}”`, body: r.stderr.trim().split("\n")[0] || `Exit code ${r.code}`, level: "error" });
+      else notify({ title: `Changed the permissions of “${ops.base(path)}”`, body: `to ${mode.padStart(3, "0")}${recursive ? ", and of everything inside" : ""}`, level: "success" });
+      cx.notify();
+    });
+  }
+
+  // Open in VS Code (Cursor, Zed…): here, or over SSH for a file on a machine (its ssh target is
+  // the one transfers use; a machine reached only through herdr-core has none).
+  openInEditor(id, path, on, cx) {
+    cx.spawn(async cx => {
+      try {
+        let host = null;
+        if (on) {
+          const m = await this.method(on);
+          if (m.method === "hc") throw new Error(`${on} has no ssh address here (it is reached through herdr-core)`);
+          host = m.remote;
+        }
+        await openIn(id, path, host);
+      } catch (e) { notify({ title: "Couldn't open it in the editor", body: String(e?.message ?? e).slice(0, 300), level: "error" }); }
+    });
+  }
+
+  // Edit in Terminal: the file in the terminal editor (the setting, else $VISUAL, $EDITOR, vi),
+  // in a terminal split under the one whose folder the tree shows, on its machine.
+  editInTerminal(path, on) {
+    const at = terminalLocation();
+    if ((at.on ?? null) !== (on ?? null)) return notify({ title: "Edit in Terminal works on the terminal's machine", body: "Open a terminal on the machine the file is on first", level: "warning" });
+    const ed = prefs().terminal_editor;
+    const argv = ed ? ["sh", "-c", `exec ${ed} "$1"`, "edit", path] : ["sh", "-c", 'exec "${VISUAL:-${EDITOR:-vi}}" "$1"', "edit", path];
+    const pane = at.terminal && !at.terminal.startsWith("terminal:") ? at.terminal : undefined;
+    try { run("pane.split", { direction: "down", ...(pane ? { pane } : {}), argv }); }
+    catch (e) { notify({ title: "Couldn't open a terminal", body: String(e?.message ?? e), level: "error" }); }
+  }
+
+  // Calculate Size: the size of everything in a folder (absolute, on `on`), shown on its row with
+  // a ~ (it changes as files do). Kept until the folder shown changes or Refresh.
+  calcSize(path, on, cx) {
+    const k = `${on ?? ""}\n${path}`;
+    if (this.sizes.get(k)?.state === "running") return;
+    this.sizes.set(k, { state: "running" });
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const r = await exec("sh", ["-c", SIZE_SCRIPT, "size", path, "120"], { on, timeout: 130000 });
+        const v = parseSizeOutput(r.stdout);
+        if (!v) throw new Error(r.stderr.trim() || "It is no longer there");
+        if (v.timedOut) { this.sizes.set(k, { state: "toolarge" }); notify({ title: `“${ops.base(path)}” is too large to measure`, body: "Measuring stopped after two minutes" }); }
+        else this.sizes.set(k, { state: "done", bytes: v.bytes, incomplete: v.incomplete });
+      } catch (e) {
+        this.sizes.delete(k);
+        notify({ title: `Couldn't measure “${ops.base(path)}”`, body: String(e?.message ?? e).slice(0, 300), level: "error" });
+      }
       cx.notify();
     });
   }
@@ -1207,8 +1537,13 @@ export default class FileTransfer extends View {
     const dragged = d?.moving && !d.out ? new Set((d.items ?? [d]).map(i => i.path)) : NONE;
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
+      if (s.hide && isHidden(entry.name, true)) continue;
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path);
       const absolute = ops.under(this.root, path);
+      // The size beside the name: a file's, or a folder's once measured (Calculate Size).
+      const measured = entry.dir ? this.sizes.get(`${this.on ?? ""}\n${absolute}`) : null;
+      const size = measured?.state === "done" ? `~${formatBytes(measured.bytes)}${measured.incomplete ? "+" : ""}`
+        : measured?.state === "toolarge" ? "too large" : !entry.dir && s.sizes && entry.size != null ? formatBytes(entry.size) : null;
       const git = s.git, nested = entry.repo && open ? this.nestedGit.get(path) : null;
       const change = git.marks[absolute];
       // A folder's own mark (a submodule) counts as a change inside it.
@@ -1258,12 +1593,18 @@ export default class FileTransfer extends View {
           this.menu({ path, dir: entry.dir, diff, history });
         })
         .on_drop((e, cx) => { cx.stop_propagation(); this.dropped(e.paths, into, cx); })
+        .when(this.selecting, el => el.child(h_flex().size(14).flex_none().items_center().justify_center().rounded(3).border_1()
+          .border_color(picked ? t.accent : t.input).bg(picked ? t.accent : t.background)
+          .when(picked, el => el.child(svg(icon("check")).size(11).text_color(t.background)))))
         .child(entry.dir ? svg(icon(`chevron-${open ? "down" : "right"}`)).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(image(fileIconPath).size(16).flex_none().when(ignored, el => el.opacity(0.45)))
         .child(div().flex_1().min_w(0).truncate().text_color(ignored ? t.dim : t.foreground).child(entry.name))
         .when(Boolean(entry.repo) && ignored, el => el.child(div().id(`repo-${path}`).size(14).flex_none()
           .tooltip("Nested Git repository · ignored by the enclosing repository")
           .child(image(`mods/${MOD}/icons/git.svg`).size(14))))
+        .when(Boolean(size), el => el.child(div().id(`size-${path}`).flex_none().text_size(11).text_color(t.dim)
+          .when(Boolean(measured?.incomplete), el => el.tooltip("Some folders could not be read: at least this much")).child(size)))
+        .when(measured?.state === "running", el => el.child(div().flex_none().w(12).text_size(11).text_color(t.dim).frames(SPIN, 90)))
         .when(draft, el => el.child(div().id(`draft-${path}`).text_size(10).text_color(t.accent).tooltip("Unsaved changes").child("●")))
         // A file says what happened to it; a folder only that something inside changed.
         .when(Boolean(mark), el => el.child(entry.dir ? div().size(7).mx(1).flex_none().rounded(4).bg(markColor(t, mark)) : div().text_size(11).text_color(markColor(t, mark)).child(mark)))
@@ -1299,7 +1640,7 @@ export default class FileTransfer extends View {
     const l = e.local_position, b = e.bounds;
     const out = l.x < 0 || l.y < 0 || l.x >= b.width || l.y >= b.height;
     // The header is in the panel's pixels: at a zoom, the window has more of them.
-    if (out || l.y < HEAD * (Number(settings()?.zoom) || 1)) this.aim(null, cx);
+    if (out || (!this.local && l.y < (HEAD + 31) * (Number(settings()?.zoom) || 1))) this.aim(null, cx);
     if (out !== Boolean(d.out)) { d.out = out; cx.notify(); }
   }
 
@@ -1371,7 +1712,11 @@ export default class FileTransfer extends View {
       .child(div().text_size(12).child(ask.text))
       .child(h_flex().flex_wrap().gap(6).justify_end()
         .child(choice("ask-cancel", "Cancel", false, cx => { this.ask = null; cx.notify(); }))
-        .child(choice("ask-replace", "Replace", true, cx => { this.ask = null; this.start(ask.job, cx); })));
+        // A paste or a transfer between trees: replace what is there, or leave it and skip those.
+        .when(Boolean(ask.choose), el => el
+          .child(choice("ask-skip", "Skip Those", false, cx => { this.ask = null; ask.choose("skip", cx); }))
+          .child(choice("ask-replace", "Replace", true, cx => { this.ask = null; ask.choose("replace", cx); })))
+        .when(!ask.choose, el => el.child(choice("ask-replace", "Replace", true, cx => { this.ask = null; this.start(ask.job, cx); }))));
   }
 
   jobRow(job, t) {
@@ -1395,6 +1740,64 @@ export default class FileTransfer extends View {
       .when(job.state === "failed" && Boolean(job.message), el => el.child(div().text_size(11).text_color(t.muted).child(job.message)));
   }
 
+  // The tree of this computer under the terminal's (Show This Computer): made while the setting
+  // is on, gone when it is off.
+  keepLower(cx) {
+    const want = prefs().this_computer && !this.local;
+    // Made a step after the draw that saw the setting: a focus handle can't be made in a draw.
+    if (want && !this.lower && !this.makingLower) {
+      this.makingLower = true;
+      cx.spawn(async cx => {
+        await cx.sleep(0);
+        this.makingLower = false;
+        if (!prefs().this_computer || this.lower) return;
+        const start = prefs().this_computer_root || home();
+        // Not `new`: Herdr's View constructor makes a view of its own, which Herdr would then
+        // start as a whole second panel. This is only the tree's code, drawn inside this one.
+        const lower = Object.create(FileTransfer.prototype);
+        lower.initTree(cx, this, { root: start, start });
+        this.split = prefs().split;
+        this.lower = lower;
+        lower.refresh(cx);
+        cx.notify();
+      });
+    } else if (!want && this.lower) {
+      this.lower.context?.watch?.pending?.cancel();
+      this.lower = null;
+    }
+  }
+
+  // Both trees, one above the other, with a line between them to drag.
+  twoTrees(t, cx) {
+    const lower = this.lower, all = this.bodyH ?? 600;
+    const top = Math.max(90, Math.min(all - 120, Math.round(all * (this.split ?? 0.55))));
+    return v_flex().id("two-trees").flex_1().min_h(0)
+      .on_size_change((size, cx) => { const h = size.height / (Number(settings().zoom) || 1); if (Math.abs(h - (this.bodyH ?? 0)) > 1) { this.bodyH = h; cx.notify(); } })
+      .child(v_flex().h(top).flex_none().min_h(0).child(this.treeView(t)))
+      .child(div().id("trees-line").h(5).flex_none().cursor_row_resize().border_t(1).border_color(this.sizing ? t.accent : t.border).hover(s => s.border_color(t.accent))
+        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.sizing = { y: e.position.y, top }; cx.notify(); }))
+      .child(h_flex().id("lower-head").h(28).flex_none().pl(10).pr(6).gap(6).items_center().bg(t.surface).border_b(1).border_color(t.border).text_size(12)
+        .child(svg(icon("laptop")).size(13).flex_none().text_color(t.muted))
+        .child(div().flex_1().min_w(0).truncate().font_semibold().child("This computer"))
+        .child(this.button("lower-close", "x", "Close this computer's tree", t, () => setPrefs({ this_computer: false }))))
+      .child(v_flex().flex_1().min_h(0).child(lower.treeView(t)));
+  }
+
+  resizeTrees(e, cx) {
+    const s = this.sizing, all = this.bodyH ?? 600, zoom = Number(settings().zoom) || 1;
+    if (!s || e.pressed_button !== "left") { this.sizing = false; return cx.notify(); }
+    const top = s.top + (e.position.y - s.y) / zoom;
+    this.split = Math.max(0.15, Math.min(0.85, top / all));
+    cx.notify();
+  }
+
+  // The tree a request is for: the one that shows its folder, on its machine.
+  treeFor(r) {
+    const lower = this.lower, on = r.on ?? null;
+    if (lower && r.root === lower.root && on === null && !(r.root === this.root && (this.on ?? null) === null && r.tree !== "lower")) return lower;
+    return this;
+  }
+
   header(t) {
     const can = this.canTransfer() && Boolean(this.root);
     const editing = this.editing, open = this.editor.docs.filter(d => !d.of).length;
@@ -1416,6 +1819,8 @@ export default class FileTransfer extends View {
         .hover(s => s.bg(t.hover)).tooltip("Back to the open files").on_click((_e, cx) => this.showEditor(cx))
         .child(svg(icon("file")).size(13).text_color(t.muted))
         .child(div().text_size(12).text_color(t.muted).child(String(open)))))
+      .when(!editing, el => el.child(this.button("head-settings", "settings", "Settings", t, () => openSettings())))
+      .when(!editing, el => el.child(this.button("head-local", "laptop", prefs().this_computer ? "Hide this computer's tree" : "Show this computer's tree below", t, () => setPrefs({ this_computer: !prefs().this_computer }))))
       .when(can, el => el.child(h_flex().flex_none().gap(2)
         .when(!editing, el => el
           .child(this.button("head-mkdir", "folder-plus", "New folder", t, () => openOverlay({ mod: MOD, kind: "dialog", width: 440, height: 214, props: { naming: { root: this.root, on: this.on, into: "", make: "folder" } } })))
@@ -1430,10 +1835,62 @@ export default class FileTransfer extends View {
     const highlight = this.handle.is_focused() ? this.cursor ?? shown ?? this.entries.get("")?.[0]?.name : shown;
     // What a drag from a row of several selected hands a terminal: all of their paths.
     const dragAll = this.root && this.selection.size > 1 ? outermost([...this.selection]).map(p => ops.under(this.root, p)) : null;
-    const list = this.rows("", 0, [], t, { dark: settings().dark !== false, parent: this.root?.split("/").pop(), ignored: this.inIgnored, git: this.git, highlight, dragAll });
+    const p = prefs();
+    const list = this.rows("", 0, [], t, { dark: settings().dark !== false, parent: this.root?.split("/").pop(), ignored: this.inIgnored, git: this.git, highlight, dragAll, hide: p.hide_dotfiles, sizes: p.show_sizes });
     // What is no longer drawn (moved, deleted, gone in a refresh, in a folder folded) is no
     // longer selected.
     this.selection = prune(this.selection, this.tree);
+    if (this.scrollTo) {
+      const index = this.tree.indexOf(this.scrollTo);
+      if (index >= 0) { this.scroll.scroll_to_item(index); this.scrollTo = null; }
+      else if (!this.loading) this.scrollTo = null;
+    }
+    if (!this.scrollTo && !this.tree.includes(this.cursor)) {
+      const shown = this.shown(this.activeFile());
+      this.cursor = this.tree.includes(shown) ? shown : this.tree[0] ?? null;
+    }
+    // File sizes switched on since the folders were listed: list them again, with sizes.
+    if (p.show_sizes && this.listedSizes === false && !this.loading) { this.listedSizes = null; this.refresh(this.cx, true); }
+    const bar = this.selecting || this.selection.size > 1;
+    return v_flex().flex_1().min_h(0).child(this.locationLine(t)).child(this.treeList(t, list)).when(bar, el => el.child(this.selectionBar(t)));
+  }
+
+  // Under a tree while rows are selected (or in Select Files): what can be done to all of them.
+  selectionBar(t) {
+    const paths = this.chosen(true), n = paths.length, abs = paths.map(p => ops.under(this.root, p));
+    const other = this.otherTree(), on = this.on ?? null;
+    const b = (id, name, tip, act) => this.button(id, name, tip, t, cx => { if (n) act(cx); });
+    return h_flex().id(`sel-bar-${this.local ? "l" : "u"}`).h(32).flex_none().px(8).gap(2).items_center().border_t(1).border_color(t.border).bg(t.surface).text_size(12)
+      .child(div().flex_1().min_w(0).truncate().text_color(n ? t.foreground : t.dim).child(n ? `${n} selected` : "Click rows to select them"))
+      .child(b("sel-chat", "chat", "Add to Chat", cx => this.addToChat(abs, on, cx)))
+      .when(Boolean(other), el => el.child(b("sel-send", other.local ? "download" : "upload", other.label, cx => this.act({ op: "send", root: this.root, on, paths }, cx))))
+      .when(this.canTransfer(), el => el.child(b("sel-down", "download", "Download…", cx => this.panel.download(abs, on, cx))))
+      .child(b("sel-copy", "copy", "Copy (then Paste in any folder)", () => this.panel.setClip("copy", on, abs)))
+      .child(b("sel-cut", "scissors", "Cut (then Paste in any folder)", () => this.panel.setClip("cut", on, abs)))
+      .child(b("sel-delete", "trash", ops.canTrash(this.on) ? `Move to ${ops.trashName()}` : "Delete…", cx => {
+        if (ops.canTrash(this.on)) this.act({ op: "trash", root: this.root, on, paths }, cx);
+        else askToDelete(this.root, this.on, paths.map(path => ({ path, dir: Boolean(this.entry(path)?.dir) })));
+      }))
+      .child(this.button("sel-done", "x", "Done selecting", t, cx => { this.selecting = false; this.selection = new Set(); cx.notify(); }));
+  }
+
+  // The line under the header: where the tree is, and the ways to go elsewhere. Up one level,
+  // Go to /, back to the terminal's folder (while another is shown), Refresh, and the folder's
+  // actions (its menu).
+  locationLine(t) {
+    const at = this.loc(), root = this.root, up = root ? upOf(root) : null, away = Boolean(root && at.home && root !== at.home);
+    const shownPath = root ? headerPath(root, at.on ? null : home()) : "";
+    const room = Math.max(8, Math.floor((this.width - (away ? 150 : 124)) / 7));
+    return h_flex().id("files-where-line").h(30).flex_none().pl(8).pr(6).gap(2).items_center().border_b(1).border_color(t.border).text_size(12)
+      .child(this.button("nav-up", "corner-left-up", up ? `Up one level (${headerPath(up, at.on ? null : home())})` : "Already at the top", t, cx => { if (up) this.goTo(up, cx); }))
+      .child(this.button("nav-top", "slash", "Go to /", t, cx => this.goTo("/", cx)))
+      .child(div().id("nav-path").flex_1().min_w(0).pl(4).truncate().text_color(away ? t.foreground : t.muted).tooltip(root ?? "").child(frontTruncate(shownPath, room)))
+      .when(away, el => el.child(this.button("nav-home", "folder", `Back to the terminal's folder (${base(at.home) || "/"})`, t, cx => this.goTo(at.home, cx))))
+      .child(this.button("nav-refresh", "refresh-cw", "Refresh", t, cx => { this.sizes = new Map(); this.refresh(cx, true); cx.notify(); }))
+      .child(this.button("nav-more", "ellipsis", "Folder actions", t, () => this.menu()));
+  }
+
+  treeList(t, list) {
     return v_flex().id("files-tree").track_scroll(this.scroll).flex_1().min_h(0).overflow_y_scrollbar().p(5).border_1().border_color(this.over?.dir === "" ? t.accent : CLEAR)
       // A release here that no row took (the padding) ends the drag at once.
       .on_mouse_up("left", (_e, cx) => this.still(cx))
@@ -1447,37 +1904,45 @@ export default class FileTransfer extends View {
 
   render(cx) {
     if (this.other) return this.other.render(cx);
-    if (key() !== this.context?.key) this.refresh(cx);
+    if (this.viewer) {
+      keys.watch(cx);
+      const t = theme();
+      return v_flex().id("ft-viewer").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13).child(this.editor.render(cx));
+    }
+    this.cx = cx;
+    if (this.locKey() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
     keys.watch(cx);
     this.openLinked(cx);
     if (this.want && Date.now() >= this.want.until) this.want = null;
     // A menu or a dialog left something to do. Taken in a task: only one copy gets it.
     // Waits one step first, in its own scope and outside the draw: act() notifies.
-    if (ops.waiting()) cx.spawn(async cx => { await cx.sleep(0); const r = ops.take(); if (r) this.act(r, cx); });
+    if (ops.waiting()) cx.spawn(async cx => { await cx.sleep(0); const r = ops.take(); if (r) this.treeFor(r).act(r, cx); });
     const t = theme();
     const jobs = store().jobs;
-    const body = this.editing && this.editor.docs.length ? this.editor.render(cx) : (this.editing = false, this.treeView(t));
-    if (!this.editing && this.scrollTo) {
-      const index = this.tree.indexOf(this.scrollTo);
-      if (index >= 0) { this.scroll.scroll_to_item(index); this.scrollTo = null; }
-      else if (!this.loading) this.scrollTo = null;
+    this.keepLower(cx);
+    const lower = this.lower;
+    if (lower) {
+      if (lower.locKey() !== lower.context?.key) lower.refresh(cx);
+      else lower.refreshIfDue(cx);
     }
-    if (!this.editing && !this.scrollTo && !this.tree.includes(this.cursor)) {
-      const shown = this.shown(this.activeFile());
-      this.cursor = this.tree.includes(shown) ? shown : this.tree[0] ?? null;
-    }
-    return v_flex().id("file-transfer").track_focus(this.handle).on_key_down((e, cx) => { if (!this.editing) this.treeKey(e, cx); })
+    const body = this.editing && this.editor.docs.length ? this.editor.render(cx) : (this.editing = false, lower ? this.twoTrees(t, cx) : this.treeView(t));
+    const dragging = this.drag ?? lower?.drag;
+    return v_flex().id("file-transfer").track_focus(this.handle).on_key_down((e, cx) => { if (!this.editing) { this.treeKey(e, cx); lower?.treeKey(e, cx); } })
       .size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
       .on_size_change((size, cx) => { const width = size.width / (Number(settings().zoom) || 1); if (width !== this.width) { this.width = width; cx.notify(); } })
       // Only while an entry is pressed: every move in the window is a call into the script.
-      .when(Boolean(this.drag), el => el
-        .on_window_mouse_move((e, cx) => this.follow(e, cx))
-        .on_window_mouse_up("left", (_e, cx) => this.ended(cx)))
+      .when(Boolean(dragging), el => el
+        .on_window_mouse_move((e, cx) => { this.follow(e, cx); lower?.follow(e, cx); })
+        .on_window_mouse_up("left", (_e, cx) => { this.ended(cx); lower?.ended(cx); }))
+      // The line between the two trees, being dragged.
+      .when(Boolean(this.sizing), el => el
+        .on_window_mouse_move((e, cx) => this.resizeTrees(e, cx))
+        .on_window_mouse_up("left", () => { this.sizing = false; setPrefs({ split: this.split }); }))
       // A release is not always seen (outside the window), and a drag left behind would turn a
       // later release into a drop. So every press that is not the one that began the drag ends it.
-      .on_mouse_down("left", (e, cx) => this.panelPress(e, cx))
-      .on_mouse_down_out((_e, cx) => this.still(cx))
+      .on_mouse_down("left", (e, cx) => { this.panelPress(e, cx); lower?.panelPress(e, cx); })
+      .on_mouse_down_out((_e, cx) => { this.still(cx); lower?.still(cx); })
       .child(this.header(t))
       .child(div().flex_1().min_h(0).flex().flex_col().child(body))
       .when(Boolean(this.ask), el => el.child(this.askBar(t)))

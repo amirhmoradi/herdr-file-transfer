@@ -39,3 +39,32 @@ This product also includes the icons of Material Icon Theme
 5.40.0), distributed under the MIT License: mods/file-transfer/icons/*.svg are
 unmodified copies of its icons, and mods/file-transfer/icons/map.js is
 generated from its manifest. Its license is in mods/file-transfer/icons/LICENSE.
+
+This product also includes code from Filer Pro
+(https://github.com/Srv-02/herdr-filerpro, commit f90bf73), Copyright (c) 2026
+Michael Mayer, distributed under the MIT License (its text is in
+mods/file-transfer/licenses/FILER-PRO-LICENSE.txt):
+
+- mods/file-transfer/browse.js adapts its folder navigation, hidden files and
+  sizes (lib/navigate.js, lib/hidden.js, lib/sizes.js).
+- mods/file-transfer/diagrams.js adapts its preview/diagrams.js;
+  mods/file-transfer/mermaid.js and bin/render-mermaid.mjs are copies of its
+  preview/mermaid.js and bin/render-mermaid.mjs (the second changed to run
+  through a linked folder), which it took from herdr-files-plus by jjongkwann
+  (https://github.com/jjongkwann/herdr-files-plus, MIT).
+- mods/file-transfer/archives.js, perms.js, editors.js and settings.js follow
+  its archive extraction, permissions dialog, editors and settings dialog
+  (lib/archives.js, bin/extract.sh, lib/perms.js, ui/permsdialog.js,
+  lib/editors.js, ui/settings.js), written again for this panel.
+- The corner-left-up, slash, refresh-cw, ellipsis, laptop, scissors, x and
+  check icons are Lucide icons copied from it.
+
+mods/file-transfer/mermaid.bundle.js is copied unchanged from Filer Pro, which
+copied it from herdr-files-plus. It bundles beautiful-mermaid 1.1.3 by Craft
+Docs (https://github.com/lukilabs/beautiful-mermaid, MIT), elkjs 0.11.1
+(https://github.com/kieler/elkjs, Eclipse Public License 2.0; its source is at
+https://github.com/kieler/elkjs/tree/0.11.1, and the bundle applies the five
+changes listed in the notices file below) and entities
+(https://github.com/fb55/entities, BSD-2-Clause). Their notices and license
+texts are in mods/file-transfer/licenses/MERMAID-NOTICES.md. The bundle runs
+only in Node, never in the Herdr app.

@@ -7,10 +7,12 @@ export const host = {
   cwd: process.cwd(), shared: new Map(), props: null, notes: [], runs: [], overlays: [], storage: new Map(),
   platform: "linux", commands: [],
 };
+// As Herdr: one storage for each set of props (views with the same props share it).
+const slot = k => `${JSON.stringify(host.props ?? null)}\n${k}`;
 globalThis.localStorage = {
-  getItem: k => host.storage.get(k) ?? null,
-  setItem: (k, v) => host.storage.set(k, String(v)),
-  removeItem: k => host.storage.delete(k),
+  getItem: k => host.storage.get(slot(k)) ?? null,
+  setItem: (k, v) => host.storage.set(slot(k), String(v)),
+  removeItem: k => host.storage.delete(slot(k)),
 };
 export const exec = (cmd, args = [], o = {}) => new Promise((resolve) => {
   execFile(cmd, args, { cwd: o.cwd, timeout: o.timeout, maxBuffer: 64 << 20, encoding: "utf8" }, (err, stdout, stderr) => {
@@ -20,10 +22,11 @@ export const exec = (cmd, args = [], o = {}) => new Promise((resolve) => {
 });
 export const hc = (args) => exec("false", args);
 export async function readTextFile(path) { try { return await readFile(path, "utf8"); } catch { return null; } }
+// As Herdr: only if the file is still `expected`; null: there must be no file yet.
 export async function writeTextFile(path, text, expected) {
-  if (expected !== undefined && expected !== null) {
+  if (expected !== undefined) {
     const now = await readTextFile(path);
-    if (now !== expected) throw new Error("The file changed on disk");
+    if (now !== expected) throw new Error(expected === null ? "The file exists (stale snapshot)" : "The file changed on disk (stale snapshot)");
   }
   await writeFile(path, text);
 }

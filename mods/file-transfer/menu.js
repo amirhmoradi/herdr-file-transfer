@@ -9,10 +9,15 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { appHome, props, closeOverlay, openOverlay, readTextFile, theme, setShared, run } from "herdr";
+import { appHome, props, closeOverlay, openOverlay, readTextFile, theme, setShared, shared, run } from "herdr";
+
+const CLIP = "file-transfer.clip";
 import * as ops from "./ops.js";
 import * as external from "./external-apps.js";
 import { askToDelete } from "./confirm.js";
+import { prefs, setPrefs } from "./prefs.js";
+import { archiveOf } from "./archives.js";
+import { editors, installed } from "./editors.js";
 
 const MOD = "file-transfer";
 const DIFF = "git-diff";
@@ -26,11 +31,14 @@ const ICON = {
   file: `mods/${MOD}/file-plus.svg`, folder: "mods/file-transfer/folder-plus.svg",
   rename: "mods/file-transfer/square-pen.svg", duplicate: "mods/file-transfer/layers.svg", reveal: "mods/file-transfer/folder.svg",
   find: "mods/file-transfer/search.svg", history: "mods/file-transfer/clock.svg", add: "mods/file-transfer/files.svg", diff: "mods/file-transfer/git-compare.svg",
+  root: `mods/${MOD}/corner-left-up.svg`, size: `mods/${MOD}/files.svg`, view: `mods/${MOD}/settings.svg`,
+  cut: `mods/${MOD}/scissors.svg`, extract: `mods/${MOD}/files.svg`, perms: `mods/${MOD}/settings.svg`, terminal: `mods/${MOD}/square-pen.svg`,
+  editor: `mods/${MOD}/open.svg`, select: `mods/${MOD}/check.svg`,
   upload: `mods/${MOD}/upload.svg`, download: `mods/${MOD}/download.svg`, chat: `mods/${MOD}/chat.svg`,
 };
 
 // Rows: { label, icon, act(cx), rule? (a line above) } and { section, rule? } (a heading, not a choice).
-function rows(m, apps, diffInstalled, localCopy, searchInstalled) {
+function rows(m, apps, diffInstalled, localCopy, searchInstalled, editorIds = []) {
   const out = [];
   // This panel's own: the transfers (transfer.sh) and the agent's chat. What they take is the
   // panel's to do: this copy is gone before a folder could be picked.
@@ -41,6 +49,16 @@ function rows(m, apps, diffInstalled, localCopy, searchInstalled) {
   ] : [];
   const download = (paths) => m.transfer ? [transfer("download", { paths }, "Download…", "download")] : [];
   const chat = (paths, rule) => transfer("chat", { paths }, "Add to Chat", "chat", rule);
+  // To the other tree, and the panel's own Copy, Cut and Paste (between folders, trees, machines).
+  const send = (paths) => m.other ? [transfer("send", { paths }, m.other.label, m.other.local ? "download" : "upload")] : [];
+  const clip = (paths, rule) => [
+    transfer("copy-clip", { paths }, "Copy", "copy", rule),
+    transfer("cut-clip", { paths }, "Cut", "cut"),
+  ];
+  const held = shared(CLIP);
+  const pasteHere = (to) => held?.paths?.length
+    ? [transfer("paste-clip", { to }, `Paste ${held.paths.length === 1 ? `“${ops.base(held.paths[0])}”` : `${held.paths.length} items`}`, "paste")] : [];
+  const select = () => transfer("select", {}, m.selecting ? "Stop Selecting" : "Select Files", "select");
   const opening = (target) => external.choices(apps, target).map(({ id, label }) => ({
     label, icon: external.isReveal(id) ? "reveal" : "open",
     act: () => ops.request({ op: "open", app: id, repo: m.repo, on: m.on, ...target }),
@@ -78,8 +96,8 @@ function rows(m, apps, diffInstalled, localCopy, searchInstalled) {
   // ([{ path, dir }]), where a folder's own contents are left out: they go with it.
   if (m.paths?.length > 1) {
     const paths = m.paths, outer = m.selection ?? paths.map(path => ({ path, dir: false }));
-    out.push({ section: `${paths.length} items` }, chat(paths), ...download(outer.map(i => i.path)));
-    if (share) out.push({ label: "Copy", icon: "copy", act: () => ops.request(outer.length === 1
+    out.push({ section: `${paths.length} items` }, chat(paths), ...send(outer.map(i => i.path)), ...download(outer.map(i => i.path)), ...clip(outer.map(i => i.path), true));
+    if (share) out.push({ label: `Copy for ${ops.filesApp()}`, icon: "copy", act: () => ops.request(outer.length === 1
       ? { op: "clip", root: m.root, on: m.on, from: outer[0].path }
       : { op: "clip", root: m.root, on: m.on, paths: outer.map(i => i.path) }) });
     out.push(
@@ -101,14 +119,31 @@ function rows(m, apps, diffInstalled, localCopy, searchInstalled) {
       label: "Open Diff", icon: "diff",
       act: () => ops.openPane(DIFF, m.tab, { ...m.diff, on: m.on ?? null, source: { kind: "work" } }),
     });
-    out.push({ section: name }, chat([m.path]), ...download([m.path]), ...(m.dir ? uploads(m.path) : []), ...actions);
+    // Desktop editors (editors.js): here, or over SSH for a machine's file. One the apps above
+    // already offer is left out.
+    const offered = new Set(actions.map(a => a.label));
+    const inEditors = editors().filter(e => editorIds.includes(e.id) && (!m.on || e.remote)).map(e => ({ label: m.on ? `Open in ${e.name} over SSH` : `Open in ${e.name}`, icon: "editor",
+      act: () => ops.request({ op: "editor", id: e.id, root: m.root, on: m.on, path: m.path }) })).filter(a => !offered.has(a.label));
+    const archive = !m.dir && archiveOf(name);
+    out.push({ section: name }, chat([m.path]), ...send([m.path]), ...download([m.path]), ...(m.dir ? uploads(m.path) : []), ...actions, ...inEditors);
+    if (!m.dir) out.push({ label: "Edit in Terminal", icon: "terminal", act: () => ops.request({ op: "terminal-edit", root: m.root, on: m.on, path: m.path }) });
+    if (archive) out.push(
+      { label: "Extract Here", icon: "extract", rule: true, act: () => ops.request({ op: "extract", root: m.root, on: m.on, path: m.path, into: false }) },
+      ...(["tar", "zip"].includes(archive.kind) ? [{ label: `Extract to “${archive.stem}/”`, icon: "extract", act: () => ops.request({ op: "extract", root: m.root, on: m.on, path: m.path, into: true }) }] : []),
+    );
+    if (m.dir) out.push(
+      { label: "Show as Root", icon: "root", rule: true, act: () => ops.request({ op: "root", root: m.root, on: m.on, path: m.path }) },
+      { label: "Calculate Size", icon: "size", act: () => ops.request({ op: "size", root: m.root, on: m.on, path: m.path }) },
+    );
     // In the folder clicked, or next to the file clicked.
     out.push(...create(m.dir ? m.path : ops.parent(m.path), true));
     if (m.dir) out.push(...find(m.path));
     out.push({ label: "Rename…", icon: "rename", rule: true, act: () => naming({ path: m.path }) });
     out.push({ label: "Duplicate", icon: "duplicate", act: () => ops.request({ op: "copy", root: m.root, on: m.on, from: m.path, dir: m.dir }) });
+    out.push(...clip([m.path], true), ...pasteHere(m.dir ? m.path : ops.parent(m.path)), select());
+    out.push({ label: "Permissions…", icon: "perms", act: () => ops.request({ op: "perms", root: m.root, on: m.on, path: m.path, dir: m.dir }) });
     if (share) {
-      out.push({ label: "Copy", icon: "copy", rule: true, act: () => ops.request({ op: "clip", root: m.root, on: m.on, from: m.path }) });
+      out.push({ label: `Copy for ${ops.filesApp()}`, icon: "copy", rule: true, act: () => ops.request({ op: "clip", root: m.root, on: m.on, from: m.path }) });
       // Into the folder clicked, or next to the file clicked.
       out.push(paste(m.dir ? m.path : ops.parent(m.path)));
     }
@@ -128,9 +163,16 @@ function rows(m, apps, diffInstalled, localCopy, searchInstalled) {
   // Nothing clicked (the header, the room under the list): the folder shown takes what is new,
   // and the paste. Its path can be copied; a relative one would be empty.
   if (!m.path && m.root) {
-    out.push({ section: ops.base(m.root), rule: out.length > 0 }, ...uploads(""), ...download([""]), ...create("", m.transfer), ...find(""));
+    out.push({ section: ops.base(m.root), rule: out.length > 0 }, ...uploads(""), ...download([""]), ...pasteHere(""), select(), ...create("", m.transfer), ...find(""));
     if (share) out.push(paste(""));
     out.push(copyPath("", false, true));
+    // What the tree shows: switches, read and written in the shared settings (prefs.js).
+    const p = prefs();
+    out.push(
+      { label: p.hide_dotfiles ? "Show Hidden Files" : "Hide Hidden Files", icon: "view", rule: true, act: () => setPrefs({ hide_dotfiles: !p.hide_dotfiles }) },
+      { label: p.show_sizes ? "Hide File Sizes" : "Show File Sizes", icon: "view", act: () => setPrefs({ show_sizes: !p.show_sizes }) },
+      { label: "Calculate Size", icon: "size", act: () => ops.request({ op: "size", root: m.root, on: m.on, path: "" }) },
+    );
   }
   if (apps?.settingsInstalled) out.push({ label: "Configure external apps…", icon: "settings", rule: true,
     act: () => run("mod.open", { name: "powertools-settings" }) });
@@ -147,6 +189,10 @@ export default class Menu {
     this.handle = cx.focus_handle();
     this.handle.focus();
     const menu = props()?.menu;
+    cx.spawn(async (cx) => {
+      this.editorIds = await installed().catch(() => []);
+      cx.notify();
+    });
     cx.spawn(async (cx) => {
       this.searchInstalled = await readTextFile(`${appHome()}/mods/${SEARCH}/mod.json`).then(text => text != null, () => false);
       cx.notify();
@@ -174,7 +220,7 @@ export default class Menu {
   render() {
     const t = theme();
     const p = props() ?? {};
-    const list = rows(p.menu ?? {}, this.apps, this.diffInstalled, this.localCopy, this.searchInstalled);
+    const list = rows(p.menu ?? {}, this.apps, this.diffInstalled, this.localCopy, this.searchInstalled, this.editorIds);
     const choices = list.filter((r) => r.act);
     // `cx`: the click's or the key's, for what is done at once (the clipboard's text).
     const choose = (r, cx) => {
